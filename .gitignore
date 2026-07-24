@@ -15,6 +15,7 @@ thirdparty/
 deprecated/docs
 tmp/
 doxygen/
+metalfpga_trace.trace/
 
 goldentests/results/
 

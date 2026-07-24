@@ -1,0 +1,17 @@
+$date
+  today
+$end
+$version
+  metalfpga
+$end
+$timescale 1ns $end
+$scope module testbench $end
+$scope module DUT $end
+$var wire 1 # carry $end
+$var wire 1 $ count_out $end
+$var wire 4 " data $end
+$var wire 1 ! reset $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0

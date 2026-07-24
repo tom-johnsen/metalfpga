@@ -16,11 +16,11 @@ module tb;
   initial begin
     $dumpfile("test_clock_big_vcd.vcd");
     $dumpvars(0, tb);
-  end
+  end 
 
   initial begin
     clk = 1'b0;
-    rst = 1'b1;
+    rst = 1'b1; 
     enable = 1'b0;
     counter = 8'h00;
     accum = 8'h00;

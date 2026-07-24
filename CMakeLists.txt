@@ -113,8 +113,26 @@ target_include_directories(metalfpga_crlibm_compare PRIVATE
 
 target_link_libraries(metalfpga_crlibm_compare PRIVATE crlibm_ref)
 
+add_executable(metalfpga_trigpi_regression
+  src/tools/trigpi_regression.cc
+)
+
+target_include_directories(metalfpga_trigpi_regression PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_test(
+    NAME metalfpga_trigpi_regression
+    COMMAND metalfpga_trigpi_regression
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/trigpi_near_zero_ulp_cases.tsv
+  )
+endif()
+
 add_custom_target(metalfpga_tools ALL
   DEPENDS metalfpga_cli metalfpga_smoke metalfpga_crlibm_compare
+          metalfpga_trigpi_regression
 )
 
 if(APPLE)

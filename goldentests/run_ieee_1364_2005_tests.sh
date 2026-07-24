@@ -49,6 +49,13 @@ FORCE_AUTO=false
 RUN_MODE=false
 SCHED_VM=false
 FALLBACK_DIAG=false
+SYSTEM_TRACE=false
+SYSTEM_TRACE_DIR=""
+SYSTEM_TRACE_LABEL=""
+SYSTEM_TRACE_INDEX=0
+SYSTEM_TRACE_TEMPLATE="MetalFPGA System Trace"
+SYSTEM_TRACE_TEMPLATE_FALLBACK="Metal System Trace"
+SYSTEM_TRACE_TEMPLATE_RESOLVED=""
 FALLBACK_CAPTURE_DIR=""
 FALLBACK_CAPTURED_PATH=""
 RUN_SKIP_TESTS=(
@@ -77,6 +84,7 @@ OPTIONS:
     --sched-vm              Pass --sched-vm to metalfpga_cli
     --fallback-diag         Emit sched-vm fallback diagnostics and capture fallbacks
     --run                   Pass --run to metalfpga_cli
+    --system-trace          Record a Metal System Trace per test (macOS only; prefers MetalFPGA System Trace if installed)
     --metalfpga PATH        Path to metalfpga_cli binary
 
 EXAMPLES:
@@ -164,6 +172,10 @@ while [[ $# -gt 0 ]]; do
         FALLBACK_DIAG=true
         shift
         ;;
+    --system-trace)
+        SYSTEM_TRACE=true
+        shift
+        ;;
     --metalfpga)
         METALFPGA="$2"
         shift 2
@@ -182,6 +194,10 @@ mkdir -p "${RESULTS_DIR}"
 # Fallback diagnostics are written to a fixed filename, so avoid parallel races.
 if [[ "${FALLBACK_DIAG}" == "true" && "${PARALLEL}" == "true" ]]; then
     echo -e "${YELLOW}Fallback diag capture is not compatible with parallel mode; disabling parallel.${NC}"
+    PARALLEL=false
+fi
+if [[ "${SYSTEM_TRACE}" == "true" && "${PARALLEL}" == "true" ]]; then
+    echo -e "${YELLOW}System trace is not compatible with parallel mode; disabling parallel.${NC}"
     PARALLEL=false
 fi
 
@@ -207,6 +223,7 @@ echo "Parallel:       ${PARALLEL}"
 [[ "${SCHED_VM}" == "true" ]] && echo "Sched VM:       enabled"
 [[ "${FALLBACK_DIAG}" == "true" ]] && echo "Fallback diag:  enabled"
 [[ "${RUN_MODE}" == "true" ]] && echo "Run:            enabled"
+[[ "${SYSTEM_TRACE}" == "true" ]] && echo "System trace:   enabled"
 echo "Results:        ${RESULTS_DIR}"
 echo ""
 
@@ -214,6 +231,10 @@ echo ""
 if ! command -v "${METALFPGA}" &> /dev/null; then
     echo -e "${RED}ERROR: metalfpga not found at: ${METALFPGA}${NC}"
     echo "Set METALFPGA_CLI environment variable or use --metalfpga option"
+    exit 1
+fi
+if [[ "${SYSTEM_TRACE}" == "true" ]] && ! command -v xcrun &> /dev/null; then
+    echo -e "${RED}ERROR: xcrun not found; --system-trace requires Xcode command line tools.${NC}"
     exit 1
 fi
 
@@ -247,6 +268,31 @@ HAS_RG=0
 if command -v rg >/dev/null 2>&1; then
     HAS_RG=1
 fi
+
+resolve_system_trace_template() {
+    if [[ -n "${SYSTEM_TRACE_TEMPLATE_RESOLVED}" ]]; then
+        echo "${SYSTEM_TRACE_TEMPLATE_RESOLVED}"
+        return 0
+    fi
+    local template="${SYSTEM_TRACE_TEMPLATE}"
+    local list
+    list="$(xcrun xctrace list templates 2>/dev/null || true)"
+    if [[ -n "${list}" ]]; then
+        if [ "$HAS_RG" -eq 1 ]; then
+            if ! echo "$list" | rg -q "^${template}$"; then
+                template="${SYSTEM_TRACE_TEMPLATE_FALLBACK}"
+            fi
+        else
+            if ! echo "$list" | grep -q "^${template}$"; then
+                template="${SYSTEM_TRACE_TEMPLATE_FALLBACK}"
+            fi
+        fi
+    else
+        template="${SYSTEM_TRACE_TEMPLATE_FALLBACK}"
+    fi
+    SYSTEM_TRACE_TEMPLATE_RESOLVED="$template"
+    echo "$template"
+}
 
 file_suggests_4state() {
     local file="$1"
@@ -312,8 +358,37 @@ run_metalfpga() {
     local exit_code
     local run_dir="${REPO_ROOT:-$PWD}"
     set +e
-    output=$(cd "$run_dir" && "${cmd[@]}" 2>&1)
-    exit_code=$?
+    if [[ "${SYSTEM_TRACE}" == "true" ]]; then
+        if [[ -z "${SYSTEM_TRACE_DIR}" ]]; then
+            SYSTEM_TRACE_DIR="${RESULTS_DIR}/trace_${TIMESTAMP}"
+        fi
+        mkdir -p "${SYSTEM_TRACE_DIR}"
+        SYSTEM_TRACE_INDEX=$((SYSTEM_TRACE_INDEX + 1))
+        local label="trace_${SYSTEM_TRACE_INDEX}"
+        if [[ -n "${SYSTEM_TRACE_LABEL}" ]]; then
+            label="$(sanitize_label "${SYSTEM_TRACE_LABEL}")"
+        fi
+        local trace_path="${SYSTEM_TRACE_DIR}/${label}.trace"
+        if [[ -e "${trace_path}" ]]; then
+            trace_path="${SYSTEM_TRACE_DIR}/${label}_${SYSTEM_TRACE_INDEX}.trace"
+        fi
+        local status_path="${SYSTEM_TRACE_DIR}/${label}_${SYSTEM_TRACE_INDEX}.status"
+        local trace_template
+        trace_template="$(resolve_system_trace_template)"
+        output=$(cd "$run_dir" && xcrun xctrace record \
+            --template "${trace_template}" \
+            --output "${trace_path}" \
+            --target-stdout - \
+            --launch -- /bin/bash -c 'cmd_status="$1"; shift; "$@" 2>&1; code=$?; echo $code > "$cmd_status"; exit $code' \
+            bash "${status_path}" "${cmd[@]}" 2>&1)
+        exit_code=$?
+        if [[ -s "${status_path}" ]]; then
+            exit_code="$(cat "${status_path}")"
+        fi
+    else
+        output=$(cd "$run_dir" && "${cmd[@]}" 2>&1)
+        exit_code=$?
+    fi
     set -e
     echo "$output"
     return $exit_code
@@ -323,13 +398,17 @@ CAPTURE_OUTPUT=""
 CAPTURE_STATUS=0
 
 capture_metalfpga() {
+    local label="$1"
+    shift
     local -a cmd=("$@")
     local output
     local exit_code
+    SYSTEM_TRACE_LABEL="$label"
     set +e
     output=$(run_metalfpga "${cmd[@]}")
     exit_code=$?
     set -e
+    SYSTEM_TRACE_LABEL=""
     CAPTURE_OUTPUT="$output"
     CAPTURE_STATUS=$exit_code
 }
@@ -477,7 +556,7 @@ run_test() {
         diag_label="4state"
     fi
 
-    capture_metalfpga "${cmd[@]}"
+    capture_metalfpga "${test_name}" "${cmd[@]}"
     output="$CAPTURE_OUTPUT"
     exit_code=$CAPTURE_STATUS
     if [[ $exit_code -ne 0 && "${use_4state}" == "false" && "${FORCE_2STATE}" == "false" ]]; then
@@ -496,7 +575,7 @@ run_test() {
             if [[ "${RUN_MODE}" == "true" ]]; then
                 cmd+=("--run")
             fi
-            capture_metalfpga "${cmd[@]}"
+            capture_metalfpga "${test_name}_4state" "${cmd[@]}"
             output="$CAPTURE_OUTPUT"
             exit_code=$CAPTURE_STATUS
             diag_label="4state"
@@ -531,7 +610,11 @@ run_test() {
                     top_cmd+=("--4state")
                 fi
                 local top_output
-                capture_metalfpga "${top_cmd[@]}"
+                local trace_label="${test_name}_top_${top}"
+                if [[ "${use_4state}" == "true" ]]; then
+                    trace_label="${trace_label}_4state"
+                fi
+                capture_metalfpga "${trace_label}" "${top_cmd[@]}"
                 top_output="$CAPTURE_OUTPUT"
                 local top_code=$CAPTURE_STATUS
                 any_output="$top_output"
@@ -666,7 +749,7 @@ echo ""
 if [[ "${PARALLEL}" == "true" ]]; then
     echo -e "${YELLOW}Parallel mode is experimental${NC}"
     export -f run_test get_test_type get_test_description file_suggests_4state is_4state_error is_multi_top_error get_module_names run_metalfpga capture_metalfpga sanitize_label extract_fallback_diag_path fallback_diag_detected capture_fallback_diag
-    export METALFPGA VERBOSE DRY_RUN LOG_FILE RED GREEN YELLOW BLUE NC REPO_ROOT FALLBACK_DIAG RESULTS_DIR TIMESTAMP FALLBACK_CAPTURE_DIR
+    export METALFPGA VERBOSE DRY_RUN LOG_FILE RED GREEN YELLOW BLUE NC REPO_ROOT FALLBACK_DIAG RESULTS_DIR TIMESTAMP FALLBACK_CAPTURE_DIR SYSTEM_TRACE SYSTEM_TRACE_DIR
     printf '%s\n' "${TEST_FILES[@]}" | xargs -P "${MAX_JOBS}" -I {} bash -c 'run_test "$@"' _ {}
 else
     for test_file in "${TEST_FILES[@]}"; do

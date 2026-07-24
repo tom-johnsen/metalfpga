@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <cstdio>
 #include <csignal>
 #include <cstdlib>
@@ -35,7 +36,6 @@
 
 namespace {
 
-constexpr const char* kMetalFpgaVersion = "dev";
 volatile sig_atomic_t g_halt_request = 0;
 
 void HandleHaltSignal(int signal) { g_halt_request = signal; }
@@ -44,6 +44,9 @@ void InstallHaltSignalHandlers() {
   std::signal(SIGINT, HandleHaltSignal);
   std::signal(SIGTERM, HandleHaltSignal);
 }
+
+const std::string& MetalFpgaVersion();
+std::string CurrentTimestamp();
 
 void PrintUsage(const char* argv0) {
   std::cerr << "Usage: " << argv0
@@ -61,7 +64,7 @@ void PrintUsage(const char* argv0) {
             << " [+ARG[=VALUE] ...]\n";
 }
 
-void PrintVersion() { std::cout << "metalfpga " << kMetalFpgaVersion << "\n"; }
+void PrintVersion() { std::cout << "metalfpga " << MetalFpgaVersion() << "\n"; }
 
 std::string TrimAscii(const std::string& input) {
   size_t start = 0;
@@ -87,6 +90,43 @@ std::string StripInlineComment(const std::string& value) {
     }
   }
   return TrimAscii(value);
+}
+
+std::string CurrentTimestamp() {
+  using std::chrono::system_clock;
+  const std::time_t now = system_clock::to_time_t(system_clock::now());
+  std::tm tm_snapshot{};
+#if defined(_WIN32)
+  localtime_s(&tm_snapshot, &now);
+#else
+  localtime_r(&now, &tm_snapshot);
+#endif
+  std::ostringstream oss;
+  oss << std::put_time(&tm_snapshot, "%Y-%m-%d %H:%M:%S %Z");
+  return oss.str();
+}
+
+const std::string& MetalFpgaVersion() {
+  static std::string cached;
+  static bool loaded = false;
+  if (loaded) {
+    return cached;
+  }
+  loaded = true;
+  cached = "dev";
+  std::ifstream in("VERSION.txt");
+  if (!in) {
+    return cached;
+  }
+  std::string line;
+  while (std::getline(in, line)) {
+    std::string value = StripInlineComment(line);
+    if (!value.empty()) {
+      cached = value;
+      break;
+    }
+  }
+  return cached;
 }
 
 bool ParseDotEnvLine(const std::string& line, std::string* key,
@@ -4216,8 +4256,8 @@ class VcdWriter {
   }
 
   void WriteHeader(const std::string& module_name) {
-    out_ << "$date\n  today\n$end\n";
-    out_ << "$version\n  metalfpga\n$end\n";
+    out_ << "$date\n  " << CurrentTimestamp() << "\n$end\n";
+    out_ << "$version\n  metalfpga " << MetalFpgaVersion() << "\n$end\n";
     out_ << "$timescale " << timescale_ << " $end\n";
     out_ << "$scope module " << module_name << " $end\n";
     struct ScopedSignal {
@@ -7198,6 +7238,9 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
   const bool has_dumpvars = ModuleUsesDumpvars(module);
   const uint32_t vcd_step_budget = (vcd_steps > 0u) ? vcd_steps : 1u;
   uint32_t effective_max_steps = max_steps;
+  if (has_dumpvars) {
+    effective_max_steps = vcd_step_budget;
+  }
 
   auto params_it = buffers.find("params");
   if (params_it != buffers.end() && params_it->second.contents()) {
@@ -7313,7 +7356,7 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
     uint32_t last_status_val = std::numeric_limits<uint32_t>::max();
     for (uint64_t iter = 0ull;; ++iter) {
       if (sched_params && has_dumpvars) {
-        sched_params->max_steps = vcd.active() ? vcd_step_budget : max_steps;
+        sched_params->max_steps = vcd_step_budget;
       }
       if (sched_halt_mode && g_halt_request != 0) {
         for (uint32_t gid = 0; gid < count; ++gid) {

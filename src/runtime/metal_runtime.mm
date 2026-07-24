@@ -15,6 +15,7 @@
 #include <mach/mach_time.h>
 #include <mutex>
 #include <optional>
+#include <os/signpost.h>
 #include <regex>
 #include <sstream>
 #include <unordered_map>
@@ -333,6 +334,8 @@ struct MetalRuntime::Impl {
   SourceStats last_source_stats;
   bool last_source_stats_valid = false;
   bool prefer_source_bindings = false;
+  bool trace_enabled = false;
+  std::atomic<uint64_t> trace_seq{0};
   bool ShouldSampleGpuTimestamps() {
     if (!gpu_timestamps) {
       return false;
@@ -649,6 +652,22 @@ std::optional<uint32_t> EnvU32(const char* key) {
   return static_cast<uint32_t>(parsed);
 }
 
+os_log_t TraceLog() {
+  static os_log_t log = os_log_create("com.metalfpga", "PointsOfInterest");
+  return log;
+}
+
+void SetObjectLabelIfEnabled(id obj, const std::string& label, bool enabled) {
+  if (!enabled || !obj || label.empty()) {
+    return;
+  }
+  if (![obj respondsToSelector:@selector(setLabel:)]) {
+    return;
+  }
+  NSString* ns_label = [NSString stringWithUTF8String:label.c_str()];
+  [(id)obj setLabel:ns_label];
+}
+
 uint32_t ChooseThreadgroupSize(uint32_t override_size,
                                uint32_t execution_width,
                                uint32_t max_threads) {
@@ -693,6 +712,31 @@ bool HasKernelSuffix(const std::string& name, const char* suffix) {
   const size_t suffix_len = std::strlen(suffix);
   return name.size() >= suffix_len &&
          name.compare(name.size() - suffix_len, suffix_len, suffix) == 0;
+}
+
+const char* SchedulerPhaseName(const std::string& name) {
+  if (HasKernelSuffix(name, "_sched_step")) {
+    return "sched_step";
+  }
+  if (HasKernelSuffix(name, "_sched_ready_reset")) {
+    return "sched_ready_reset";
+  }
+  if (HasKernelSuffix(name, "_sched_wait_eval")) {
+    return "sched_wait_eval";
+  }
+  if (HasKernelSuffix(name, "_sched_ready_flags")) {
+    return "sched_ready_flags";
+  }
+  if (HasKernelSuffix(name, "_sched_ready_compact")) {
+    return "sched_ready_compact";
+  }
+  if (HasKernelSuffix(name, "_sched_ready_dispatch")) {
+    return "sched_ready_dispatch";
+  }
+  if (HasKernelSuffix(name, "_sched_exec_ready")) {
+    return "sched_exec_ready";
+  }
+  return nullptr;
 }
 
 bool IsExecReadyKernelName(const std::string& name) {
@@ -1852,6 +1896,7 @@ bool MetalRuntime::Initialize(std::string* error) {
     if (auto every = EnvU32("METALFPGA_DISPATCH_TIMING_EVERY")) {
       impl_->dispatch_timing_every = std::max(1u, *every);
     }
+    impl_->trace_enabled = EnvEnabled("METALFPGA_TRACE");
     impl_->batch_barriers =
         !EnvEnabled("METALFPGA_BATCH_BARRIERS_DISABLE");
     impl_->batch_barrier_alias = EnvEnabled("METALFPGA_BATCH_BARRIER_ALIAS");
@@ -1889,6 +1934,8 @@ bool MetalRuntime::Initialize(std::string* error) {
   if (!impl_->queue) {
     impl_->queue = [impl_->device newMTL4CommandQueue];
   }
+  SetObjectLabelIfEnabled((id)impl_->queue, "metalfpga.queue",
+                          impl_->trace_enabled);
   if (!impl_->queue) {
     if (error) {
       *error = "Metal command queue unavailable";
@@ -2338,6 +2385,9 @@ bool MetalRuntime::CreateKernel(const std::string& name, MetalKernel* kernel,
     }
     impl_->pipeline_cache[name] = [pipeline retain];
   }
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled((id)pipeline, "metalfpga.pipeline " + name, true);
+  }
   MetalKernel temp;
   temp.pipeline_ = pipeline;
   temp.thread_execution_width_ =
@@ -2423,6 +2473,9 @@ bool MetalRuntime::CreateKernel(const std::string& name, MetalKernel* kernel,
       [pipeline release];
       temp.pipeline_ = nullptr;
       return false;
+    }
+    if (impl_->trace_enabled) {
+      SetObjectLabelIfEnabled((id)table, "metalfpga.argtable " + name, true);
     }
     temp.argument_table_ = table;
     temp.max_buffer_bindings_ = max_index + 1u;
@@ -2663,6 +2716,11 @@ MetalBuffer MetalRuntime::CreateBuffer(size_t length,
   if (!mtl_buffer) {
     return buffer;
   }
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)mtl_buffer,
+        "metalfpga.buffer " + std::to_string(length) + "B", true);
+  }
   if (impl_->residency_set) {
     id<MTLAllocation> allocation = (id<MTLAllocation>)mtl_buffer;
     if (![impl_->residency_set containsAllocation:allocation]) {
@@ -2778,9 +2836,33 @@ bool MetalRuntime::Dispatch(const MetalKernel& kernel,
     }
     return false;
   }
+
+  const bool trace_enabled = impl_->trace_enabled;
+  const uint64_t trace_seq =
+      trace_enabled
+          ? impl_->trace_seq.fetch_add(1, std::memory_order_relaxed) + 1u
+          : 0u;
+  const unsigned long long trace_batch =
+      static_cast<unsigned long long>(trace_seq);
+  os_signpost_id_t trace_id = OS_SIGNPOST_ID_INVALID;
+  bool trace_interval = false;
+  os_signpost_id_t encode_id = OS_SIGNPOST_ID_INVALID;
+  bool encode_interval = false;
+  os_signpost_id_t commit_id = OS_SIGNPOST_ID_INVALID;
+  bool commit_interval = false;
+  os_signpost_id_t wait_id = OS_SIGNPOST_ID_INVALID;
+  bool wait_interval = false;
+
   const auto t_cmd_created = log_dispatch
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)cmd,
+        "metalfpga.dispatch " + std::to_string(trace_seq) + " " +
+            kernel.Name(),
+        true);
+  }
   [cmd beginCommandBufferWithAllocator:impl_->allocator];
   if (impl_->residency_set && !impl_->residency_set_queue) {
     [cmd useResidencySet:impl_->residency_set];
@@ -2870,6 +2952,29 @@ bool MetalRuntime::Dispatch(const MetalKernel& kernel,
   const size_t binding_count = bindings.size();
   MTLSize threads_per_group = MTLSizeMake(threadgroup, 1, 1);
   MTLSize grid = MTLSizeMake(grid_size, 1, 1);
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)encoder,
+        "kernel " + kernel.Name() + " grid=" +
+            std::to_string(grid_size) + " tg=" +
+            std::to_string(threadgroup),
+        true);
+    trace_id = os_signpost_id_make_with_pointer(
+        TraceLog(), (__bridge const void*)cmd);
+    os_signpost_interval_begin(
+        TraceLog(), trace_id, "metalfpga.dispatch",
+        "kernel=%{public}s grid=%u tg=%u",
+        kernel.Name().c_str(), grid_size, threadgroup);
+    trace_interval = true;
+  }
+  auto trace_end = [&](const char* result) {
+    if (!trace_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), trace_id, "metalfpga.dispatch",
+                            "result=%{public}s", result);
+  };
+  
   if (sample_gpu) {
     [encoder writeTimestampWithGranularity:impl_->TimestampGranularity()
                                   intoHeap:impl_->timestamp_heap
@@ -3005,6 +3110,7 @@ bool MetalRuntime::Dispatch(const MetalKernel& kernel,
         dispatch_time(DISPATCH_TIME_NOW,
                       static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC);
     if (dispatch_semaphore_wait(done, timeout) != 0) {
+      trace_end("timeout");
       log_timing("timeout");
       if (error) {
         *error = "Metal dispatch timed out";
@@ -3023,6 +3129,7 @@ bool MetalRuntime::Dispatch(const MetalKernel& kernel,
   dispatch_release(done);
 #endif
   if (commit_error) {
+    trace_end("error");
     log_timing("error");
     if (error) {
       *error = FormatNSError(commit_error);
@@ -3032,6 +3139,7 @@ bool MetalRuntime::Dispatch(const MetalKernel& kernel,
     [impl_->allocator reset];
     return false;
   }
+  trace_end("ok");
   log_timing("ok");
   if (sample_gpu) {
     impl_->LogGpuTimestampResult("dispatch", grid_size, 1);
@@ -3110,9 +3218,32 @@ bool MetalRuntime::DispatchIndirectThreads(
     }
     return false;
   }
+  const bool trace_enabled = impl_->trace_enabled;
+  const uint64_t trace_seq =
+      trace_enabled
+          ? impl_->trace_seq.fetch_add(1, std::memory_order_relaxed) + 1u
+          : 0u;
+  const unsigned long long trace_batch =
+      static_cast<unsigned long long>(trace_seq);
+  os_signpost_id_t trace_id = OS_SIGNPOST_ID_INVALID;
+  bool trace_interval = false;
+  os_signpost_id_t encode_id = OS_SIGNPOST_ID_INVALID;
+  bool encode_interval = false;
+  os_signpost_id_t commit_id = OS_SIGNPOST_ID_INVALID;
+  bool commit_interval = false;
+  os_signpost_id_t wait_id = OS_SIGNPOST_ID_INVALID;
+  bool wait_interval = false;
+  
   const auto t_cmd_created = log_dispatch
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)cmd,
+        "metalfpga.dispatch_indirect " + std::to_string(trace_seq) +
+            " " + kernel.Name(),
+        true);
+  }
   [cmd beginCommandBufferWithAllocator:impl_->allocator];
   if (impl_->residency_set && !impl_->residency_set_queue) {
     [cmd useResidencySet:impl_->residency_set];
@@ -3199,6 +3330,30 @@ bool MetalRuntime::DispatchIndirectThreads(
   const uint32_t thread_exec_width = kernel.ThreadExecutionWidth();
   const uint32_t max_threads_per_tg = kernel.MaxThreadsPerThreadgroup();
   const size_t binding_count = bindings.size();
+  if (trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)encoder,
+        "kernel " + kernel.Name() + " grid=" +
+            std::to_string(grid_size) + " tg=" +
+            std::to_string(threadgroup),
+        true);
+    trace_id = os_signpost_id_make_with_pointer(
+        TraceLog(), (__bridge const void*)cmd);
+    os_signpost_interval_begin(
+        TraceLog(), trace_id, "metalfpga.dispatch_indirect",
+        "kernel=%{public}s grid=%u tg=%u",
+        kernel.Name().c_str(), grid_size, threadgroup);
+    trace_interval = true;
+  }
+  auto trace_end = [&](const char* result) {
+    if (!trace_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), trace_id,
+                             "metalfpga.dispatch_indirect",
+                             "result=%{public}s", result);
+  };
+  
   if (sample_gpu) {
     [encoder writeTimestampWithGranularity:impl_->TimestampGranularity()
                                   intoHeap:impl_->timestamp_heap
@@ -3337,6 +3492,7 @@ bool MetalRuntime::DispatchIndirectThreads(
         dispatch_time(DISPATCH_TIME_NOW,
                       static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC);
     if (dispatch_semaphore_wait(done, timeout) != 0) {
+      trace_end("timeout");
       log_timing("timeout");
       if (error) {
         *error = "Metal dispatch timed out";
@@ -3355,6 +3511,7 @@ bool MetalRuntime::DispatchIndirectThreads(
   dispatch_release(done);
 #endif
   if (commit_error) {
+    trace_end("error");
     log_timing("error");
     if (error) {
       *error = FormatNSError(commit_error);
@@ -3364,6 +3521,7 @@ bool MetalRuntime::DispatchIndirectThreads(
     [impl_->allocator reset];
     return false;
   }
+  trace_end("ok");
   log_timing("ok");
   if (sample_gpu) {
     impl_->LogGpuTimestampResult("dispatch", grid_size, 1);
@@ -3430,9 +3588,33 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
     }
     return false;
   }
+
+  const bool trace_enabled = impl_->trace_enabled;
+  const uint64_t trace_seq =
+      trace_enabled
+          ? impl_->trace_seq.fetch_add(1, std::memory_order_relaxed) + 1u
+          : 0u;
+  const unsigned long long trace_batch =
+      static_cast<unsigned long long>(trace_seq);
+  os_signpost_id_t trace_id = OS_SIGNPOST_ID_INVALID;
+  bool trace_interval = false;
+  os_signpost_id_t encode_id = OS_SIGNPOST_ID_INVALID;
+  bool encode_interval = false;
+  os_signpost_id_t commit_id = OS_SIGNPOST_ID_INVALID;
+  bool commit_interval = false;
+  os_signpost_id_t wait_id = OS_SIGNPOST_ID_INVALID;
+  bool wait_interval = false;
+  
   const auto t_cmd_created = log_dispatch
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)cmd,
+        "metalfpga.batch " + std::to_string(trace_seq) +
+            " dispatches=" + std::to_string(dispatches.size()),
+        true);
+  }
   [cmd beginCommandBufferWithAllocator:impl_->allocator];
   if (impl_->residency_set && !impl_->residency_set_queue) {
     [cmd useResidencySet:impl_->residency_set];
@@ -3446,6 +3628,62 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
     [cmd release];
     return false;
   }
+  if (impl_->trace_enabled) {
+    SetObjectLabelIfEnabled(
+        (id)encoder,
+        "metalfpga.batch dispatches=" +
+            std::to_string(dispatches.size()),
+        true);
+    trace_id = os_signpost_id_make_with_pointer(
+        TraceLog(), (__bridge const void*)cmd);
+    os_signpost_interval_begin(
+        TraceLog(), trace_id, "metalfpga.dispatch_batch",
+        "batch=%llu dispatches=%lu grid=%u", trace_batch,
+        static_cast<unsigned long>(dispatches.size()), grid_size);
+    trace_interval = true;
+    encode_id = os_signpost_id_generate(TraceLog());
+    os_signpost_interval_begin(
+        TraceLog(), encode_id, "metalfpga.batch_encode",
+        "batch=%llu dispatches=%lu", trace_batch,
+        static_cast<unsigned long>(dispatches.size()));
+    encode_interval = true;
+  }
+  auto trace_end = [&](const char* result) {
+    if (!trace_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), trace_id,
+                             "metalfpga.dispatch_batch",
+                             "batch=%llu result=%{public}s", trace_batch,
+                             result);
+  };
+  auto trace_encode_end = [&](const char* result) {
+    if (!encode_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), encode_id,
+                             "metalfpga.batch_encode",
+                             "batch=%llu result=%{public}s", trace_batch,
+                             result);
+  };
+  auto trace_commit_end = [&](const char* result) {
+    if (!commit_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), commit_id,
+                             "metalfpga.batch_commit",
+                             "batch=%llu result=%{public}s", trace_batch,
+                             result);
+  };
+  auto trace_wait_end = [&](const char* result) {
+    if (!wait_interval) {
+      return;
+    }
+    os_signpost_interval_end(TraceLog(), wait_id, "metalfpga.batch_wait",
+                             "batch=%llu result=%{public}s", trace_batch,
+                             result);
+  };
+  
   bool sample_gpu = impl_->ShouldSampleGpuTimestamps();
   if (sample_gpu) {
     std::string ts_error;
@@ -3473,6 +3711,13 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
     barrier_visibility = static_cast<MTL4VisibilityOptions>(
         barrier_visibility | MTL4VisibilityOptionResourceAlias);
   }
+  if (impl_->trace_enabled) {
+    os_signpost_event_emit(
+        TraceLog(), trace_id, "batch.config",
+        "batch=%llu dispatches=%lu barriers=%d alias=%d", trace_batch,
+        static_cast<unsigned long>(dispatches.size()),
+        impl_->batch_barriers ? 1 : 0, barrier_alias ? 1 : 0);
+  }
   uint32_t threadgroup_first = 0;
   bool threadgroup_mixed = false;
   uint32_t grid_first = 0;
@@ -3488,11 +3733,43 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
       if (error) {
         *error = "Metal kernel unavailable for dispatch";
       }
+      trace_encode_end("error");
+      trace_end("error");
       [encoder endEncoding];
       [cmd endCommandBuffer];
       [cmd release];
       return false;
     }
+
+    const std::string& kernel_name = kernel->Name();
+    const char* phase_name = nullptr;
+    if (trace_enabled) {
+      phase_name = SchedulerPhaseName(kernel_name);
+    }
+    if (!phase_name) {
+      phase_name = "none";
+    }
+    os_signpost_id_t dispatch_id = OS_SIGNPOST_ID_INVALID;
+    bool dispatch_interval = false;
+    if (trace_enabled) {
+      dispatch_id = os_signpost_id_generate(TraceLog());
+      os_signpost_interval_begin(
+          TraceLog(), dispatch_id, "metalfpga.dispatch_encode",
+          "batch=%llu index=%zu kernel=%{public}s phase=%{public}s",
+          trace_batch, dispatch_index, kernel_name.c_str(), phase_name);
+      dispatch_interval = true;
+    }
+    
+    auto dispatch_interval_end = [&](const char* result) {
+      if (!dispatch_interval) {
+        return;
+      }
+      os_signpost_interval_end(
+          TraceLog(), dispatch_id, "metalfpga.dispatch_encode",
+          "batch=%llu index=%zu result=%{public}s", trace_batch,
+          dispatch_index, result);
+    };
+    
     id<MTLComputePipelineState> pipeline =
         (id<MTLComputePipelineState>)kernel->pipeline_;
     [encoder setComputePipelineState:pipeline];
@@ -3510,6 +3787,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
       if (error) {
         *error = "Metal 4 argument table unavailable for bindings";
       }
+      dispatch_interval_end("error");
+      trace_encode_end("error");
+      trace_end("error");
       [encoder endEncoding];
       [cmd endCommandBuffer];
       [cmd release];
@@ -3533,6 +3813,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
                        std::to_string(binding.index) + ", max=" +
                        std::to_string(max_bindings - 1u) + ")";
             }
+            dispatch_interval_end("error");
+            trace_encode_end("error");
+            trace_end("error");
             [encoder endEncoding];
             [cmd endCommandBuffer];
             [cmd release];
@@ -3544,6 +3827,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
                        std::to_string(binding.offset) + ", length=" +
                        std::to_string(binding.buffer->length()) + ")";
             }
+            dispatch_interval_end("error");
+            trace_encode_end("error");
+            trace_end("error");
             [encoder endEncoding];
             [cmd endCommandBuffer];
             [cmd release];
@@ -3583,11 +3869,23 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
     if (dispatch_grid > grid_max) {
       grid_max = dispatch_grid;
     }
+    if (impl_->trace_enabled) {
+      os_signpost_event_emit(
+          TraceLog(), trace_id, "dispatch",
+          "batch=%llu index=%zu phase=%{public}s kernel=%{public}s "
+          "grid=%u tg=%u indirect=%d binds=%zu",
+          trace_batch, dispatch_index, phase_name, kernel_name.c_str(),
+          dispatch_grid, threadgroup, use_indirect ? 1 : 0,
+          bindings ? bindings->size() : 0);
+    }
     if (use_indirect) {
       if (!indirect_buffer->handle_) {
         if (error) {
           *error = "Metal indirect dispatch buffer unavailable";
         }
+        dispatch_interval_end("error");
+        trace_encode_end("error");
+        trace_end("error");
         [encoder endEncoding];
         [cmd endCommandBuffer];
         [cmd release];
@@ -3597,6 +3895,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
         if (error) {
           *error = "Metal indirect dispatch offset not 4-byte aligned";
         }
+        dispatch_interval_end("error");
+        trace_encode_end("error");
+        trace_end("error");
         [encoder endEncoding];
         [cmd endCommandBuffer];
         [cmd release];
@@ -3607,6 +3908,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
         if (error) {
           *error = "Metal indirect dispatch buffer too small for arguments";
         }
+        dispatch_interval_end("error");
+        trace_encode_end("error");
+        trace_end("error");
         [encoder endEncoding];
         [cmd endCommandBuffer];
         [cmd release];
@@ -3628,6 +3932,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
         if (error) {
           *error = "Indirect dispatch buffer missing threadsPerThreadgroup";
         }
+        dispatch_interval_end("error");
+        trace_encode_end("error");
+        trace_end("error");
         [encoder endEncoding];
         [cmd endCommandBuffer];
         [cmd release];
@@ -3638,6 +3945,9 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
         if (error) {
           *error = "Indirect dispatch threadsPerThreadgroup mismatch";
         }
+        dispatch_interval_end("error");
+        trace_encode_end("error");
+        trace_end("error");
         [encoder endEncoding];
         [cmd endCommandBuffer];
         [cmd release];
@@ -3654,10 +3964,27 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
       [encoder dispatchThreads:grid threadsPerThreadgroup:threads_per_group];
     }
     if (impl_->batch_barriers && dispatch_index + 1 < dispatches.size()) {
+      if (trace_enabled) {
+        os_signpost_event_emit(
+            TraceLog(), trace_id, "barrier",
+            "batch=%llu index=%zu alias=%d", trace_batch, dispatch_index,
+            barrier_alias ? 1 : 0);
+      }
       [encoder barrierAfterEncoderStages:MTLStageDispatch
                      beforeEncoderStages:MTLStageDispatch
                        visibilityOptions:barrier_visibility];
     }
+    dispatch_interval_end("ok");
+  }
+  if (trace_enabled) {
+    os_signpost_event_emit(
+        TraceLog(), trace_id, "batch.summary",
+        "batch=%llu dispatches=%lu binds=%zu tg=%u tg_mixed=%d "
+        "grid_min=%u grid_max=%u grid_mixed=%d",
+        trace_batch, static_cast<unsigned long>(dispatches.size()),
+        bindings_total, threadgroup_first, threadgroup_mixed ? 1 : 0,
+        (grid_min == std::numeric_limits<uint32_t>::max()) ? 0u : grid_min,
+        grid_max, grid_mixed ? 1 : 0);
   }
   if (sample_gpu) {
     [encoder writeTimestampWithGranularity:impl_->TimestampGranularity()
@@ -3665,6 +3992,7 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
                                    atIndex:1];
   }
   [encoder endEncoding];
+  trace_encode_end("ok");
   [cmd endCommandBuffer];
   const auto t_encode_done = log_dispatch
                                  ? std::chrono::steady_clock::now()
@@ -3694,15 +4022,32 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
                                   ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
   const CFTimeInterval t_commit_host =
-      log_dispatch ? HostTimeSeconds() : 0.0;
+      (log_dispatch || trace_enabled) ? HostTimeSeconds() : 0.0;
+  if (trace_enabled) {
+    commit_id = os_signpost_id_generate(TraceLog());
+    os_signpost_interval_begin(
+        TraceLog(), commit_id, "metalfpga.batch_commit",
+        "batch=%llu", trace_batch);
+    commit_interval = true;
+  }
   const id<MTL4CommandBuffer> buffers[] = {cmd};
   [impl_->queue commit:buffers count:1 options:options];
+  if (trace_enabled) {
+    trace_commit_end("ok");
+  }
   const auto t_commit_done = log_dispatch
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
   const auto t_wait_start = log_dispatch
                                 ? t_commit_done
                                 : std::chrono::steady_clock::time_point{};
+  if (trace_enabled) {
+    wait_id = os_signpost_id_generate(TraceLog());
+    os_signpost_interval_begin(
+        TraceLog(), wait_id, "metalfpga.batch_wait",
+        "batch=%llu", trace_batch);
+    wait_interval = true;
+  }
   auto log_timing = [&](const char* result) {
     if (!log_dispatch) {
       return;
@@ -3795,6 +4140,8 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
         dispatch_time(DISPATCH_TIME_NOW,
                       static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC);
     if (dispatch_semaphore_wait(done, timeout) != 0) {
+      trace_end("timeout");
+      trace_wait_end("timeout");
       log_timing("timeout");
       if (error) {
         *error = "Metal dispatch timed out";
@@ -3813,6 +4160,8 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
   dispatch_release(done);
 #endif
   if (commit_error) {
+    trace_end("error");
+    trace_wait_end("error");
     log_timing("error");
     if (error) {
       *error = FormatNSError(commit_error);
@@ -3822,6 +4171,20 @@ bool MetalRuntime::DispatchBatch(const std::vector<MetalDispatch>& dispatches,
     [impl_->allocator reset];
     return false;
   }
+  trace_wait_end("ok");
+  if (trace_enabled && feedback_times.has.load(std::memory_order_acquire)) {
+    double feedback_start =
+        feedback_times.gpu_start.load(std::memory_order_relaxed);
+    double feedback_end =
+        feedback_times.gpu_end.load(std::memory_order_relaxed);
+    double queue_ms = (feedback_start - t_commit_host) * 1000.0;
+    double gpu_exec_ms = (feedback_end - feedback_start) * 1000.0;
+    os_signpost_event_emit(
+        TraceLog(), trace_id, "batch.feedback",
+        "batch=%llu queue_ms=%.3f gpu_exec_ms=%.3f", trace_batch,
+        queue_ms, gpu_exec_ms);
+  }
+  trace_end("ok");
   log_timing("ok");
   if (sample_gpu) {
     impl_->LogGpuTimestampResult("dispatch_batch", grid_size,
