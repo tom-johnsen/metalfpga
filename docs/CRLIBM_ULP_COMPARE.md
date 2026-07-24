@@ -1,117 +1,147 @@
-# CRlibm ULP Comparison Harness
+# Binary64 ULP Validation
 
-This document defines the reference pipeline for validating the gpga real
-library against CPU CRlibm, producing ULP error summaries that justify the
-"IEEE-754 compliant" claim.
+This document describes the validation pipeline for the GPGA software
+binary64 implementation. It distinguishes the host C++ fallback from the
+Metal 4 implementation. A successful host run is evidence for the shared
+numeric algorithms, not evidence that the Metal kernel has executed
+correctly.
 
-## Goals
+## Status
 
-- Bit-exact or correctly rounded (<= 0.5 ULP) results vs CPU CRlibm.
-- Coverage of RN/RD/RU/RZ where exposed.
-- Repeatable artifacts for README claims.
+### Host C++ fallback
 
-## Current Status (latest run)
+The host comparator runs the functions in `include/gpga_real.h` against
+CRLIBM. It covers the supported unary functions in RN, RD, RU, and RZ, plus
+`pow` in RN.
 
-- Latest artifact: `artifacts/real_ulp/bea80182`
-- Count: 100,000 vectors per function/mode, seed 1
-- Result: **99,999/100,000 ULP=0, 1/100,000 ULP=1**
-- Culprit: `tanpi:rn` — single case with ULP=1 at input `0xbdf623268eb172b4`
-  - Reference: `0xbe1162f83d3fa6f6`
-  - Got: `0xbe1162f83d3fa6f5`
-- All other functions/modes: max ULP = 0 (bit-exact across 100k cases)
+The current host campaign established the following:
 
-## Remaining Work
+- 995 previously observed near-zero `sinpi` and `tanpi` disagreements are
+  direct regression cases and pass after the SCS small-argument fix.
+- A 100-seed random run at 100,000 vectors per function and rounding mode
+  found no disagreements.
+- A 1,000-seed random run at the same size performed 8.1 billion GPGA versus
+  CRLIBM comparisons.
+- That run produced six `tanpi` directed-rounding disagreements. MPFR at 256,
+  512, 1024, and 2048 bits was stable for each and matched GPGA, not CRLIBM.
 
-All validation work completed:
-- ✅ Full suite run at 100k vectors per function/mode
-- ✅ CI integration with sanity subset and `summary.json` publishing
-- ✅ IEEE-754 compliant claim documented in README with artifact links
-- ✅ Extended vector generation for pole-near stress and subnormal sweeps
+Therefore, within this host campaign, GPGA has no MPFR-confirmed nonzero ULP
+errors. This is not an exhaustive proof over all binary64 inputs.
 
-## Inputs
+### Metal 4 GPU path
 
-Each test case is a tuple:
+The Metal 4 implementation has not yet run this comparison campaign. GPU
+validation remains required before making a GPU ULP0 claim.
 
-- `func`: math function name
-- `mode`: rounding mode (rn/rd/ru/rz)
-- `arg0`, `arg1`: IEEE-754 binary64 input bits
-- Optional: domain tags (finite, subnormal, NaN, +/-0, +/-Inf)
+## Oracle Policy
 
-## Outputs
+CRLIBM is a fast screening reference, not the final authority. Its six
+observed `tanpi` errors demonstrate why a CRLIBM disagreement cannot by
+itself be reported as a GPGA defect.
 
-- `max_ulp` per function/mode
-- `avg_ulp` per function/mode
-- `worst_case` input(s)
-- Bit-exact pass/fail counts
-- Full CSV or JSON of per-vector results
+The policy is:
 
-## Reference Build (CPU CRlibm)
+1. Compare GPGA with CRLIBM across a broad deterministic corpus.
+2. Send every disagreement to MPFR.
+3. Evaluate MPFR at 256, 512, 1024, and 2048 bits, then apply the requested
+   binary64 rounding mode.
+4. Classify a stable result as one of:
+   - `mpfr=crlibm`: MPFR-confirmed GPGA error.
+   - `mpfr=gpga`: CRLIBM exception.
+   - `mpfr=neither`, `unstable`, or `unsupported`: unresolved and retained
+     for investigation.
 
-- Use `thirdparty/crlibm/` as source of truth.
-- Build a small host-side runner that exposes:
-  - `crlibm_<func>_<mode>(double x [, double y])`
-- Output IEEE-754 bits for reference results.
+Regression fixtures use MPFR-derived expected bits. They do not use CRLIBM
+as their source of truth.
 
-## GPU Under Test (gpga)
+## Inputs and Results
 
-- Use `metalfpga_cli` to compile and run a generated Verilog testbench.
-- Testbench accepts packed input bits and writes output bits to buffers.
-- Output buffers are dumped to host and compared to CRlibm output.
+Each test vector stores raw IEEE-754 binary64 bits:
 
-## ULP Computation
+- `function`
+- `mode`: `rn`, `rd`, `ru`, or `rz`
+- `input0` and, for binary functions, `input1`
 
-- Convert output bits to ordered integer space:
-  - For signed values, map negatives to descending order (two's complement
-    on sign bit, aka "lexicographic" transform).
-- ULP = absolute difference in ordered integer space.
-- For NaN: only compare that both are NaN (payload may differ).
-- For Inf: require same sign.
-- For +0/-0: accept sign-specific match (or explicitly track sign rules).
+Comparisons also store raw CRLIBM and GPGA result bits. ULP distance is the
+absolute distance after mapping IEEE binary64 encodings into monotonic integer
+order. NaNs require NaN classification on both sides. Infinities require an
+exact sign match. Signed zero behavior is tracked as a bit-level result.
 
-## Vector Generation
+The random batch artifacts are:
 
-### Uniform + Edge Mix
+- `summary.json`: aggregate counts and worst observed CRLIBM disagreement per
+  function and mode.
+- `mismatches.tsv`: every CRLIBM disagreement, without a full per-vector CSV.
+- `crlibm_disagreements.tsv`: batch-level aggregation of mismatch records.
+- `mpfr_verification.tsv`: full MPFR adjudication results.
+- `ulp_errors.txt`: MPFR-confirmed GPGA errors only.
+- `crlibm_exceptions.tsv`: MPFR-confirmed CRLIBM errors.
+- `mpfr_unresolved.tsv`: cases requiring further investigation.
 
-- Random finite values across exponent range.
-- Dense sampling around:
-  - 0, subnormals, +/-min normal, +/-max finite
-  - boundaries for each function domain
-- Deterministic seed for reproducibility.
+Keeping CRLIBM exceptions is deliberate. They are evidence for the oracle
+decision and must not be silently discarded.
 
-### Function-Specific Domains
+## Vector Corpus
 
-- `log`, `log1p`: x > 0 (log1p: x > -1)
-- `sqrt`: x >= 0
-- `asin`, `acos`: x in [-1, 1]
-- `tan`: avoid near pi/2 multiples (separate stress vectors for poles)
-- `pow`: include integer exponents + edge cases (0^0, negative base)
+The baseline corpus mixes deterministic edge inputs and seeded random finite
+binary64 values. Function domains are enforced before generating random
+values.
 
-## Harness Layout (Proposed)
+- `log`, `log2`, and `log10`: positive inputs.
+- `log1p`: inputs greater than -1.
+- `asin` and `acos`: inputs in [-1, 1].
+- Other unary functions: finite binary64 inputs.
+- `pow`: pairs of raw binary64 inputs, with explicit special-value cases.
 
-- `tools/crlibm_ref_runner/` (CPU reference executable)
-- `tools/real_ulp_compare/` (driver + report generator)
-- `artifacts/real_ulp/` (results per run)
-  - `vectors.json`
-  - `results.csv`
-  - `summary.json`
+Future hard-case work must add targeted sweeps around range-reduction
+boundaries, poles, subnormal transitions, powers of two, integers,
+half-integers, and known hard-to-round cases from external libraries.
 
-## CLI Integration (Proposed)
+## Metal 4 Validation Design
 
-- `metalfpga_cli --crlibm-compare <funcs> --seed <n> --count <n>`
-- Optional flags:
-  - `--mode rn|rd|ru|rz|all`
-  - `--edge-only`
-  - `--domain strict|loose`
-  - `--report-json <path>`
+The GPU comparison mode belongs in `metalfpga_cli` as a standalone command:
 
-## Acceptance Criteria
+```text
+metalfpga_cli --crlibm-compare all --mode all --seed 1 --count 100000 \
+  --out-dir artifacts/real_ulp/metal-<timestamp>
+```
 
-- RN: max ULP <= 0.5 for all supported functions.
-- RD/RU/RZ: matches directed rounding outputs from CRlibm.
-- Pow: explicitly report any deviations (CRlibm is not fully proven for pow).
+It must not generate or simulate a Verilog testbench. Verilog system
+functions expose only the normal language-level interface and do not provide
+the RN, RD, RU, and RZ APIs required by this validation.
 
-## Notes / Caveats
+Instead, the command should:
 
-- This is a validation pipeline, not required for normal builds.
-- The reference runner uses CPU double; CRlibm is the correctness oracle.
-- Keep all inputs/outputs as 64-bit bit patterns to avoid host rounding.
+1. Reuse the shared vector generator, operation registry, ULP comparison, and
+   artifact writer used by the host comparator.
+2. Create shared input and output `ulong` buffers through `MetalRuntime`.
+3. Compile a small generated MSL test kernel with `MTL4Compiler`.
+4. Link that kernel to the production `gpga_real` Metal dynamic library.
+5. Dispatch one Metal thread per vector through `MTL4ComputeCommandEncoder`.
+6. Read raw output bits after `MetalRuntime::Dispatch` completes.
+7. Compare GPU bits to CRLIBM, then classify every disagreement with MPFR.
+
+The runtime already uses `MTL4Compiler`, `MTL4CommandQueue`,
+`MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, and `MTL4ComputePipeline`.
+The GPU harness must use those existing Metal 4 paths. It must not add a
+legacy Metal command path.
+
+The real dynamic-library interface currently exposes normal Verilog-facing
+operations but not all rounding-mode variants. Before the GPU command can be
+implemented, `gpga_real_lib.metal` and `gpga_real_decl.h` need a narrow
+test-facing dispatcher for the functions and modes covered by the comparator.
+The dispatcher accepts raw input bits and returns raw output bits, ensuring
+the harness performs no host or native floating-point conversion.
+
+## Acceptance Language
+
+Use these terms precisely:
+
+- `ULP0 across campaign`: every disagreement in the stated corpus was either
+  absent or MPFR-confirmed in GPGA's favor.
+- `correctly rounded`: every tested result equals the correctly rounded
+  binary64 result, which is ULP0, not merely within one ULP.
+- `globally correctly rounded`: requires exhaustive verification or a proof;
+  random campaigns do not establish this claim.
+- `GPU ULP0`: requires a completed Metal 4 campaign. Host results alone do
+  not establish it.
