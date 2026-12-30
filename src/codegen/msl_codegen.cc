@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <queue>
@@ -3710,6 +3711,172 @@ SystemTaskInfo BuildSystemTaskInfo(const Module& module) {
   }
   return info;
 }
+
+// A process runs in steps, and only between steps can time pass. A branch or a
+// loop whose body waits (or hands over a delayed assignment) is therefore split
+// into a decision, the steps of its bodies, jumps, and one exit that all paths
+// share.
+class StepSplitter {
+ public:
+  using Append = std::function<void(const Statement&)>;
+
+  /// Appends `stmt` as steps. False: it is no branch or loop.
+  bool Split(const Statement& stmt, const Append& append,
+             std::vector<const Statement*>* steps) {
+    switch (stmt.kind) {
+      case StatementKind::kIf: {
+        if (!stmt.condition) {
+          return false;
+        }
+        const size_t then_label = NewLabel();
+        const size_t else_label = NewLabel();
+        const size_t exit_label = NewLabel();
+        Decide(*stmt.condition, then_label, else_label, steps);
+        Body(stmt.then_branch, then_label, exit_label, append, steps);
+        Body(stmt.else_branch, else_label, exit_label, append, steps);
+        Exit(exit_label, steps);
+        return true;
+      }
+      case StatementKind::kCase: {
+        const size_t exit_label = NewLabel();
+        Statement decision;
+        decision.kind = StatementKind::kCase;
+        decision.case_kind = stmt.case_kind;
+        if (stmt.case_expr) {
+          decision.case_expr = CloneExpr(*stmt.case_expr);
+        }
+        std::vector<size_t> labels;
+        for (const auto& item : stmt.case_items) {
+          labels.push_back(NewLabel());
+          CaseItem choice;
+          for (const auto& label : item.labels) {
+            choice.labels.push_back(label ? CloneExpr(*label) : nullptr);
+          }
+          choice.body.push_back(JumpStatement());
+          decision.case_items.push_back(std::move(choice));
+        }
+        const size_t default_label = NewLabel();
+        decision.default_branch.push_back(JumpStatement());
+        const Statement& kept = Keep(std::move(decision), steps);
+        decisions_.insert(&kept);
+        for (size_t i = 0; i < labels.size(); ++i) {
+          jumps_[&kept.case_items[i].body[0]] = labels[i];
+        }
+        jumps_[&kept.default_branch[0]] = default_label;
+        for (size_t i = 0; i < labels.size(); ++i) {
+          Body(stmt.case_items[i].body, labels[i], exit_label, append, steps);
+        }
+        Body(stmt.default_branch, default_label, exit_label, append, steps);
+        Exit(exit_label, steps);
+        return true;
+      }
+      case StatementKind::kFor:
+        if (!stmt.for_condition) {
+          return false;
+        }
+        Assign(stmt.for_init_lhs, stmt.for_init_rhs.get(), steps);
+        Loop(*stmt.for_condition, stmt.for_body, &stmt, append, steps);
+        return true;
+      case StatementKind::kWhile:
+        if (!stmt.while_condition) {
+          return false;
+        }
+        Loop(*stmt.while_condition, stmt.while_body, nullptr, append, steps);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /// A step (or the only statement of a decision's branch) that goes elsewhere.
+  bool IsJump(const Statement& stmt) const { return jumps_.count(&stmt) > 0; }
+  int Target(const Statement& jump) const {
+    return static_cast<int>(labels_[jumps_.at(&jump)]);
+  }
+  bool IsExit(const Statement& stmt) const { return exits_.count(&stmt) > 0; }
+  bool IsDecision(const Statement& stmt) const {
+    return decisions_.count(&stmt) > 0;
+  }
+
+ private:
+  size_t NewLabel() {
+    labels_.push_back(0u);
+    return labels_.size() - 1u;
+  }
+  static Statement JumpStatement() {
+    Statement jump;
+    jump.kind = StatementKind::kEventTrigger;
+    return jump;
+  }
+  const Statement& Keep(Statement stmt, std::vector<const Statement*>* steps) {
+    made_.push_back(std::move(stmt));
+    steps->push_back(&made_.back());
+    return made_.back();
+  }
+  void Jump(size_t label, std::vector<const Statement*>* steps) {
+    jumps_[&Keep(JumpStatement(), steps)] = label;
+  }
+  void Exit(size_t label, std::vector<const Statement*>* steps) {
+    labels_[label] = steps->size();
+    exits_.insert(&Keep(JumpStatement(), steps));
+  }
+  void Decide(const Expr& condition, size_t then_label, size_t else_label,
+              std::vector<const Statement*>* steps) {
+    Statement decision;
+    decision.kind = StatementKind::kIf;
+    decision.condition = CloneExpr(condition);
+    decision.then_branch.push_back(JumpStatement());
+    decision.else_branch.push_back(JumpStatement());
+    const Statement& kept = Keep(std::move(decision), steps);
+    decisions_.insert(&kept);
+    jumps_[&kept.then_branch[0]] = then_label;
+    jumps_[&kept.else_branch[0]] = else_label;
+  }
+  void Body(const std::vector<Statement>& body, size_t label, size_t exit_label,
+            const Append& append, std::vector<const Statement*>* steps) {
+    labels_[label] = steps->size();
+    for (const auto& inner : body) {
+      append(inner);
+    }
+    Jump(exit_label, steps);
+  }
+  void Assign(const std::string& lhs, const Expr* rhs,
+              std::vector<const Statement*>* steps) {
+    if (!rhs) {
+      return;
+    }
+    Statement assign;
+    assign.kind = StatementKind::kAssign;
+    assign.assign.lhs = lhs;
+    assign.assign.rhs = CloneExpr(*rhs);
+    assign.assign.nonblocking = false;
+    Keep(std::move(assign), steps);
+  }
+  void Loop(const Expr& condition, const std::vector<Statement>& body,
+            const Statement* for_stmt, const Append& append,
+            std::vector<const Statement*>* steps) {
+    const size_t head_label = NewLabel();
+    const size_t body_label = NewLabel();
+    const size_t exit_label = NewLabel();
+    labels_[head_label] = steps->size();
+    Decide(condition, body_label, exit_label, steps);
+    labels_[body_label] = steps->size();
+    for (const auto& inner : body) {
+      append(inner);
+    }
+    if (for_stmt) {
+      Assign(for_stmt->for_step_lhs, for_stmt->for_step_rhs.get(), steps);
+    }
+    Jump(head_label, steps);
+    Exit(exit_label, steps);
+  }
+
+  std::deque<Statement> made_;
+  std::vector<size_t> labels_;  // the step's number, which is also its pc
+  std::unordered_map<const Statement*, size_t> jumps_;
+  std::unordered_set<const Statement*> exits_;
+  std::unordered_set<const Statement*> decisions_;
+};
 
 std::vector<size_t> OrderAssigns(const Module& module) {
   const size_t count = module.assigns.size();
@@ -21926,11 +22093,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         } else {
           out << "    switch (sched_wait_id[idx]) {\n";
           for (size_t i = 0; i < wait_exprs.size(); ++i) {
+            out << "      case " << i << "u: {\n";
             FsExpr cond = emit_expr4(*wait_exprs[i]);
             cond = hoist_full_for_use(cond, 8);
-            out << "      case " << i << "u:\n";
             out << "        ready = (" << cond_bool(cond) << ");\n";
             out << "        break;\n";
+            out << "      }\n";
           }
           out << "      default:\n";
           out << "        ready = false;\n";
@@ -24625,6 +24793,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
       };
 
+      StepSplitter splitter;
       std::function<bool(const Statement&)> inline_needs_scheduler;
       inline_needs_scheduler = [&](const Statement& stmt) -> bool {
         if (stmt.kind == StatementKind::kAssign && stmt.assign.delay) {
@@ -24709,6 +24878,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               const std::unordered_set<std::string>& locals_override,
               int resume_pc, ExprCache* cache, const auto& self) -> void {
           std::string pad(indent, ' ');
+          if (splitter.IsJump(stmt)) {
+            out << pad << "__gpga_goto = " << splitter.Target(stmt) << "u;\n";
+            return;
+          }
           if (stmt.kind == StatementKind::kTaskCall &&
               IsSystemTaskName(stmt.task_name)) {
             emit_system_task(stmt, indent);
@@ -25370,6 +25543,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               block_spans;
           std::function<void(const Statement&)> append_stmt;
           append_stmt = [&](const Statement& stmt) -> void {
+            if (stmt.kind != StatementKind::kRepeat && inline_needs_scheduler(stmt) &&
+                splitter.Split(stmt, append_stmt, &stmts)) {
+              return;
+            }
             if (stmt.kind == StatementKind::kBlock &&
                 !stmt.block_label.empty()) {
               stmts.push_back(&stmt);
@@ -25647,6 +25824,15 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               next_pc = next_override_it->second;
             }
             out << "                case " << pc << ": {\n";
+            if (splitter.IsJump(stmt) || splitter.IsExit(stmt)) {
+              const int goto_pc =
+                  splitter.IsJump(stmt) ? splitter.Target(stmt) : next_pc;
+              out << "                  sched_pc[idx] = " << goto_pc << "u;\n";
+              out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+              out << "                  break;\n";
+              out << "                }\n";
+              continue;
+            }
             if (stmt.kind == StatementKind::kAssign) {
               if (!stmt.assign.rhs) {
                 out << "                  sched_pc[idx] = " << next_pc
@@ -26660,6 +26846,17 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 continue;
               }
             }
+            if (splitter.IsDecision(stmt)) {
+              out << "                  uint __gpga_goto = " << next_pc << "u;\n";
+              ExprCache decision_cache;
+              emit_inline_stmt(stmt, 18, sched_locals, next_pc,
+                               &decision_cache, emit_inline_stmt);
+              out << "                  sched_pc[idx] = __gpga_goto;\n";
+              out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+              out << "                  break;\n";
+              out << "                }\n";
+              continue;
+            }
             int inline_resume_pc = next_pc;
             if (stmt.kind == StatementKind::kWhile ||
                 stmt.kind == StatementKind::kFor ||
@@ -26757,14 +26954,21 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               int inline_resume_pc = body_case.next_pc;
               ExprCache inline_cache;
               for (const auto* inner : body_case.body) {
+                if (splitter.IsJump(*inner)) {
+                  continue;  // a service decided; the jump is made below
+                }
                 emit_inline_stmt(*inner, 18, sched_locals, inline_resume_pc,
                                  &inline_cache, emit_inline_stmt);
               }
             }
+            const int after_pc =
+                (body_case.body.size() == 1 &&
+                 splitter.IsJump(*body_case.body[0]))
+                    ? splitter.Target(*body_case.body[0])
+                    : body_case.next_pc;
             out << "                  if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
-            out << "                    sched_pc[idx] = " << body_case.next_pc
-                << "u;\n";
-            if (body_case.next_pc == pc_done) {
+            out << "                    sched_pc[idx] = " << after_pc << "u;\n";
+            if (after_pc == pc_done) {
               out << "                    sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
             } else {
               out << "                    sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
@@ -26980,11 +27184,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         } else {
           out << "            switch (sched_wait_id[idx]) {\n";
           for (size_t i = 0; i < wait_exprs.size(); ++i) {
+            out << "              case " << i << "u: {\n";
             FsExpr cond = emit_expr4(*wait_exprs[i]);
             cond = hoist_full_for_use(cond, 16);
-            out << "              case " << i << "u:\n";
             out << "                ready = (" << cond_bool(cond) << ");\n";
             out << "                break;\n";
+            out << "              }\n";
           }
           out << "              default:\n";
           out << "                ready = false;\n";
@@ -27311,11 +27516,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         } else {
           out << "          switch (sched_wait_id[idx]) {\n";
           for (size_t i = 0; i < wait_exprs.size(); ++i) {
+            out << "            case " << i << "u: {\n";
             FsExpr cond = emit_expr4(*wait_exprs[i]);
             cond = hoist_full_for_use(cond, 16);
-            out << "            case " << i << "u:\n";
             out << "              ready = (" << cond_bool(cond) << ");\n";
             out << "              break;\n";
+            out << "            }\n";
           }
           out << "            default:\n";
           out << "              ready = false;\n";
@@ -41523,6 +41729,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           }
         };
 
+        StepSplitter splitter;
         std::function<bool(const Statement&)> inline_needs_scheduler;
         inline_needs_scheduler = [&](const Statement& stmt) -> bool {
           if (stmt.kind == StatementKind::kAssign && stmt.assign.delay) {
@@ -41618,6 +41825,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 const std::unordered_set<std::string>& locals_override,
                 int resume_pc, const auto& self) -> void {
         std::string pad(indent, ' ');
+        if (splitter.IsJump(stmt)) {
+          out << pad << "__gpga_goto = " << splitter.Target(stmt) << "u;\n";
+          return;
+        }
         if (stmt.kind == StatementKind::kTaskCall &&
             IsSystemTaskName(stmt.task_name)) {
           emit_system_task(stmt, indent);
@@ -42132,6 +42343,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             block_spans;
         std::function<void(const Statement&)> append_stmt;
         append_stmt = [&](const Statement& stmt) -> void {
+          if (stmt.kind != StatementKind::kRepeat && inline_needs_scheduler(stmt) &&
+              splitter.Split(stmt, append_stmt, &stmts)) {
+            return;
+          }
           if (stmt.kind == StatementKind::kBlock &&
               !stmt.block_label.empty()) {
             stmts.push_back(&stmt);
@@ -42408,6 +42623,15 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             next_pc = next_override_it->second;
           }
           out << "                case " << pc << ": {\n";
+          if (splitter.IsJump(stmt) || splitter.IsExit(stmt)) {
+            const int goto_pc =
+                splitter.IsJump(stmt) ? splitter.Target(stmt) : next_pc;
+            out << "                  sched_pc[idx] = " << goto_pc << "u;\n";
+            out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+            out << "                  break;\n";
+            out << "                }\n";
+            continue;
+          }
           if (stmt.kind == StatementKind::kAssign) {
             if (!stmt.assign.rhs) {
               out << "                  sched_pc[idx] = " << next_pc
@@ -43370,6 +43594,16 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               continue;
             }
           }
+          if (splitter.IsDecision(stmt)) {
+            out << "                  uint __gpga_goto = " << next_pc << "u;\n";
+            emit_inline_stmt(stmt, 18, sched_locals, next_pc,
+                             emit_inline_stmt);
+            out << "                  sched_pc[idx] = __gpga_goto;\n";
+            out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+            out << "                  break;\n";
+            out << "                }\n";
+            continue;
+          }
           int inline_resume_pc = next_pc;
           if (stmt.kind == StatementKind::kWhile ||
               stmt.kind == StatementKind::kFor ||
@@ -43443,12 +43677,19 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           } else {
             int inline_resume_pc = body_case.next_pc;
             for (const auto* inner : body_case.body) {
+              if (splitter.IsJump(*inner)) {
+                continue;  // a service decided; the jump is made below
+              }
               emit_inline_stmt(*inner, 18, sched_locals, inline_resume_pc,
                                emit_inline_stmt);
             }
           }
           int next_pc = body_case.is_forever_body ? body_case.loop_pc
                                                    : body_case.next_pc;
+          if (body_case.body.size() == 1 &&
+              splitter.IsJump(*body_case.body[0])) {
+            next_pc = splitter.Target(*body_case.body[0]);
+          }
           out << "                  if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
           out << "                    sched_pc[idx] = " << next_pc << "u;\n";
           if (next_pc == pc_done) {
