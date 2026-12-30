@@ -1131,6 +1131,8 @@ class Parser {
     bool lhs_is_range = false;
     int lhs_msb = 0;
     int lhs_lsb = 0;
+    bool is_mos = false;
+    bool is_resistive = false;
     std::unique_ptr<Expr> lhs_msb_expr;
     std::unique_ptr<Expr> lhs_lsb_expr;
     std::unique_ptr<Expr> rhs;
@@ -1747,6 +1749,8 @@ class Parser {
           assign.strength1 = gate_assign.strength1;
           assign.has_strength = gate_assign.has_strength;
           assign.delay = gate_assign.delay;
+          assign.is_mos = gate_assign.is_mos;
+          assign.is_resistive = gate_assign.is_resistive;
           assign.is_implicit = true;
           module.assigns.push_back(std::move(assign));
         }
@@ -1984,45 +1988,40 @@ class Parser {
         has_strength = true;
       }
     }
-    std::vector<std::string> targets;
+    std::vector<std::unique_ptr<Expr>> targets;
     while (true) {
-      if (MatchSymbol("(")) {
-        while (true) {
-          std::string name;
-          if (!ConsumeIdentifier(&name)) {
-            ErrorHere("expected net name in pullup/pulldown");
-            return false;
+      if (Peek().kind == TokenKind::kIdentifier) {  // the instance's name
+        Advance();
+        bool has_array = false;
+        int array_msb = 0;
+        int array_lsb = 0;
+        if (!ParseInstanceRange(&has_array, &array_msb, &array_lsb)) {
+          return false;
+        }
+      }
+      if (!MatchSymbol("(")) {
+        ErrorHere("expected '(' after pullup/pulldown");
+        return false;
+      }
+      while (true) {
+        auto target = ParseExpr();
+        if (!target) {
+          return false;
+        }
+        if (target->kind == ExprKind::kConcat && !target->repeat_expr) {
+          for (auto& element : target->elements) {
+            targets.push_back(std::move(element));
           }
-          targets.push_back(name);
-          if (MatchSymbol(",")) {
-            continue;
-          }
+        } else {
+          targets.push_back(std::move(target));
+        }
+        if (!MatchSymbol(",")) {
           break;
         }
-        if (!MatchSymbol(")")) {
-          ErrorHere("expected ')' after pullup/pulldown");
-          return false;
-        }
-      } else {
-        std::string instance_name;
-        if (!ConsumeIdentifier(&instance_name)) {
-          ErrorHere("expected pullup/pulldown instance or net name");
-          return false;
-        }
-        if (!MatchSymbol("(")) {
-          ErrorHere("expected '(' after pullup/pulldown instance");
-          return false;
-        }
-        std::string name;
-        if (!ConsumeIdentifier(&name)) {
-          ErrorHere("expected net name in pullup/pulldown");
-          return false;
-        }
-        if (!MatchSymbol(")")) {
-          ErrorHere("expected ')' after pullup/pulldown");
-          return false;
-        }
-        targets.push_back(name);
+      }
+      if (!MatchSymbol(")")) {
+        ErrorHere("expected ')' after pullup/pulldown");
+        return false;
       }
       if (MatchSymbol(",")) {
         continue;
@@ -2033,15 +2032,34 @@ class Parser {
       ErrorHere("expected ';' after pullup/pulldown");
       return false;
     }
-    uint64_t value = pull_up ? 1u : 0u;
-    for (const auto& name : targets) {
+    for (const auto& target : targets) {
+      GateOutputInfo out;
+      if (!ResolveGateOutput(*target, &out, false)) {
+        return false;
+      }
+      const std::string& name = out.name;
       if (LookupSignalWidth(name) <= 0) {
         AddOrUpdateNet(module, name, NetType::kWire, 1, false, nullptr, nullptr,
                        {});
       }
       Assign assign;
       assign.lhs = name;
-      assign.rhs = MakeNumberExpr(value);
+      if (out.has_range) {
+        assign.lhs_has_range = true;
+        assign.lhs_msb = out.msb;
+        assign.lhs_lsb = out.is_range ? out.lsb : out.msb;
+        if (out.msb_expr) {
+          assign.lhs_msb_expr = CloneExprSimple(*out.msb_expr);
+          assign.lhs_lsb_expr = CloneExprSimple(
+              out.is_range && out.lsb_expr ? *out.lsb_expr : *out.msb_expr);
+        }
+      }
+      auto bit = MakeNumberExpr(pull_up ? 1u : 0u);  // in every bit of the net
+      bit->value_bits = bit->number;
+      bit->number_width = 1;
+      bit->has_width = true;
+      bit->is_signed = true;
+      assign.rhs = MakeUnaryExpr('S', std::move(bit));
       assign.has_strength = true;
       assign.is_implicit = true;
       if (has_pair_strength) {
@@ -2562,15 +2580,21 @@ class Parser {
     return select;
   }
 
-  bool ResolveSwitchTerminal(const Expr& expr, std::string* name) {
-    if (!name) {
-      return false;
-    }
+  bool ResolveSwitchTerminal(const Expr& expr, std::string* name,
+                             std::unique_ptr<Expr>* bit) {
     if (expr.kind == ExprKind::kIdentifier) {
       *name = expr.ident;
       return true;
     }
-    ErrorHere("switch terminal must be identifier in v0");
+    const bool select = expr.kind == ExprKind::kSelect && !expr.has_range;
+    if ((select || expr.kind == ExprKind::kIndex) && expr.base &&
+        expr.base->kind == ExprKind::kIdentifier &&
+        !IsArrayName(expr.base->ident)) {
+      *name = expr.base->ident;
+      *bit = CloneExprSimple(select ? *expr.msb_expr : *expr.index);
+      return true;
+    }
+    ErrorHere("a terminal of a switch must be a net or a bit of one");
     return false;
   }
 
@@ -2929,8 +2953,14 @@ class Parser {
           }
 
           std::unique_ptr<Expr> rhs;
+          // What comes out of a gate is never the z that went in: "a & a".
+          auto no_z = [&](std::unique_ptr<Expr> value) {
+            auto same = CloneExprSimple(*value);
+            return MakeBinary('&', std::move(value), std::move(same));
+          };
           if (gate == "buf") {
-            rhs = std::move(inputs[0]);
+            rhs = options_.enable_4state ? no_z(std::move(inputs[0]))
+                                         : std::move(inputs[0]);
           } else if (gate == "not") {
             rhs = MakeUnaryExpr('~', std::move(inputs[0]));
           } else if (gate == "and" || gate == "nand") {
@@ -2959,7 +2989,10 @@ class Parser {
             if (gate == "bufif0") {
               enable = MakeUnaryExpr('!', std::move(enable));
             }
-            rhs = MakeTernaryExpr(std::move(enable), std::move(inputs[0]),
+            rhs = MakeTernaryExpr(std::move(enable),
+                                  options_.enable_4state
+                                      ? no_z(std::move(inputs[0]))
+                                      : std::move(inputs[0]),
                                   MakeZExpr(output_width));
           } else if (gate == "notif0" || gate == "notif1") {
             std::unique_ptr<Expr> enable = std::move(inputs[1]);
@@ -2978,6 +3011,8 @@ class Parser {
             }
             rhs = MakeTernaryExpr(std::move(gate_expr), std::move(inputs[0]),
                                   MakeZExpr(output_width));
+            assign.is_mos = true;
+            assign.is_resistive = gate[0] == 'r';
           } else {
             ErrorHere("unsupported gate primitive in v0");
             return false;
@@ -3108,10 +3143,53 @@ class Parser {
         return false;
       }
     }
+    while (true) {
+      if (!ParseSwitchInstance(prim, strength0, strength1, has_strength,
+                               module)) {
+        return false;
+      }
+      if (!MatchSymbol(",")) {
+        break;
+      }
+    }
+    if (!MatchSymbol(";")) {
+      ErrorHere("expected ';' after switch primitive");
+      return false;
+    }
+    return true;
+  }
+
+  /// "[3:0]" behind the name of a primitive: the numbers of its instances.
+  bool ParseInstanceRange(bool* has_range, int* msb, int* lsb) {
+    std::shared_ptr<Expr> msb_expr;
+    std::shared_ptr<Expr> lsb_expr;
+    int width = 0;
+    if (!ParseRange(&width, &msb_expr, &lsb_expr, has_range)) {
+      return false;
+    }
+    int64_t left = 0;
+    int64_t right = 0;
+    if (*has_range) {
+      if (!msb_expr || !lsb_expr || !EvalConstExpr(*msb_expr, &left) ||
+          !EvalConstExpr(*lsb_expr, &right)) {
+        ErrorHere("the range of instances must be constant");
+        return false;
+      }
+      *msb = static_cast<int>(left);
+      *lsb = static_cast<int>(right);
+    }
+    return true;
+  }
+
+  bool ParseSwitchInstance(const std::string& prim, Strength strength0,
+                           Strength strength1, bool has_strength,
+                           Module* module) {
+    bool has_array = false;
+    int array_msb = 0;
+    int array_lsb = 0;
     if (Peek().kind == TokenKind::kIdentifier) {
       Advance();
-      if (MatchSymbol("[")) {
-        ErrorHere("switch arrays not supported in v0");
+      if (!ParseInstanceRange(&has_array, &array_msb, &array_lsb)) {
         return false;
       }
     }
@@ -3136,11 +3214,6 @@ class Parser {
       ErrorHere("expected ')' after switch primitive ports");
       return false;
     }
-    if (!MatchSymbol(";")) {
-      ErrorHere("expected ';' after switch primitive");
-      return false;
-    }
-
     if (prim == "tran") {
       if (ports.size() != 2) {
         ErrorHere("tran requires exactly 2 ports in v0");
@@ -3161,36 +3234,81 @@ class Parser {
       return false;
     }
 
-    std::string a_name;
-    std::string b_name;
-    if (!ResolveSwitchTerminal(*ports[0], &a_name) ||
-        !ResolveSwitchTerminal(*ports[1], &b_name)) {
-      return false;
+    const int count = has_array ? std::abs(array_msb - array_lsb) + 1 : 1;
+    for (int i = 0; i < count; ++i) {
+      Switch sw;
+      sw.strength0 = strength0;
+      sw.strength1 = strength1;
+      sw.has_strength = has_strength;
+      if (prim == "tran") {
+        sw.kind = SwitchKind::kTran;
+      } else if (prim == "tranif1") {
+        sw.kind = SwitchKind::kTranif1;
+      } else if (prim == "tranif0") {
+        sw.kind = SwitchKind::kTranif0;
+      } else {
+        sw.kind = SwitchKind::kCmos;
+      }
+      std::unique_ptr<Expr> a_bit;
+      std::unique_ptr<Expr> b_bit;
+      if (!ResolveSwitchTerminal(*ports[0], &sw.a, &a_bit) ||
+          !ResolveSwitchTerminal(*ports[1], &sw.b, &b_bit)) {
+        return false;
+      }
+      // Of a vector as wide as the row of switches each one gets its bit.
+      auto own_bit = [&](const std::string& name, std::unique_ptr<Expr>* bit) {
+        if (has_array && !*bit && LookupSignalWidth(name) == count &&
+            count > 1) {
+          *bit = BitOfVector(name, i);
+        }
+      };
+      own_bit(sw.a, &a_bit);
+      own_bit(sw.b, &b_bit);
+      sw.a_bit = std::move(a_bit);
+      sw.b_bit = std::move(b_bit);
+      auto control = [&](const Expr& port) {
+        if (has_array && count > 1 && port.kind == ExprKind::kIdentifier &&
+            LookupSignalWidth(port.ident) == count) {
+          auto select = std::make_unique<Expr>();
+          select->kind = ExprKind::kIndex;
+          select->base = CloneExprSimple(port);
+          select->index = BitOfVector(port.ident, i);
+          return select;
+        }
+        return CloneExprSimple(port);
+      };
+      if (ports.size() > 2) {
+        sw.control = control(*ports[2]);
+      }
+      if (ports.size() > 3) {
+        sw.control_n = control(*ports[3]);
+      }
+      module->switches.push_back(std::move(sw));
     }
-
-    Switch sw;
-    sw.strength0 = strength0;
-    sw.strength1 = strength1;
-    sw.has_strength = has_strength;
-    if (prim == "tran") {
-      sw.kind = SwitchKind::kTran;
-    } else if (prim == "tranif1") {
-      sw.kind = SwitchKind::kTranif1;
-    } else if (prim == "tranif0") {
-      sw.kind = SwitchKind::kTranif0;
-    } else {
-      sw.kind = SwitchKind::kCmos;
-    }
-    sw.a = a_name;
-    sw.b = b_name;
-    if (prim == "tranif1" || prim == "tranif0") {
-      sw.control = std::move(ports[2]);
-    } else if (prim == "cmos" || prim == "rcmos") {
-      sw.control = std::move(ports[2]);
-      sw.control_n = std::move(ports[3]);
-    }
-    module->switches.push_back(std::move(sw));
     return true;
+  }
+
+  /// The number that the bit `place` places from the right of a vector has.
+  std::unique_ptr<Expr> BitOfVector(const std::string& name, int place) {
+    std::shared_ptr<Expr> msb;
+    std::shared_ptr<Expr> lsb;
+    for (const auto& net : current_module_->nets) {
+      if (net.name == name) {
+        msb = net.msb_expr;
+        lsb = net.lsb_expr;
+      }
+    }
+    int64_t left = 0;
+    int64_t right = 0;
+    if (!msb || !lsb || !EvalConstExpr(*msb, &left) ||
+        !EvalConstExpr(*lsb, &right)) {
+      return MakeNumberExpr(static_cast<uint64_t>(place));
+    }
+    const int64_t number = left < right ? right - place : right + place;
+    auto positive =
+        MakeNumberExpr(static_cast<uint64_t>(number < 0 ? -number : number));
+    return number < 0 ? MakeUnaryExpr('-', std::move(positive))
+                      : std::move(positive);
   }
 
   enum class SpecifyDestKind {
@@ -6373,6 +6491,9 @@ class Parser {
         assign.delay = delay;
         assign.lhs = name;
         assign.rhs = std::move(init);
+        assign.strength0 = strength0;
+        assign.strength1 = strength1;
+        assign.has_strength = has_strength;
         assign.is_implicit = true;
         module->assigns.push_back(std::move(assign));
       }
@@ -8072,6 +8193,7 @@ class Parser {
     out->base_char = expr.base_char;
     out->is_signed = expr.is_signed;
     out->is_real_literal = expr.is_real_literal;
+    out->is_unsized = expr.is_unsized;
     out->op = expr.op;
     out->unary_op = expr.unary_op;
     out->msb = expr.msb;
@@ -13702,6 +13824,7 @@ class Parser {
     expr->z_bits = z_bits;
     expr->has_base = true;
     expr->base_char = base_char;
+    expr->is_unsized = is_unsized;
     expr->is_signed = is_signed || is_unsized;
     if (size > 0) {
       expr->has_width = true;

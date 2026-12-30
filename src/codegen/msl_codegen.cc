@@ -837,7 +837,20 @@ bool IsRealLiteralExpr(const Expr& expr) {
 bool IsArrayNet(const Module& module, const std::string& name,
                 int* element_width, int* array_size);
 
+bool WorkOutRealValue(const Expr& expr, const Module& module);
+
 bool ExprIsRealValue(const Expr& expr, const Module& module) {
+  if (expr.kind != ExprKind::kBinary && expr.kind != ExprKind::kUnary &&
+      expr.kind != ExprKind::kTernary) {
+    return WorkOutRealValue(expr, module);
+  }
+  if (expr.real_when_emitted < 0) {
+    expr.real_when_emitted = WorkOutRealValue(expr, module) ? 1 : 0;
+  }
+  return expr.real_when_emitted == 1;
+}
+
+bool WorkOutRealValue(const Expr& expr, const Module& module) {
   switch (expr.kind) {
     case ExprKind::kIdentifier:
       return SignalIsReal(module, expr.ident);
@@ -13564,7 +13577,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         continue;
       }
       if (net.type == NetType::kReg ||
-          scheduled_reads.count(net.name) > 0) {
+          dumps_waves || scheduled_reads.count(net.name) > 0) {
         buffered_regs.insert(net.name);
       }
     }
@@ -22838,7 +22851,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "    sched_phase[gid] = GPGA_SCHED_PHASE_ACTIVE;\n";
         out << "    uint __gpga_prev_flags = sched_flags[gid];\n";
         out << "    sched_flags[gid] = (__gpga_prev_flags & (GPGA_SCHED_FLAG_VM_DEBUG |\n";
-        out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
+        out << "                                          GPGA_SCHED_FLAG_EXEC_READY |\n"
+               "                                          GPGA_SCHED_FLAG_HOLD_TIME))\n";
         out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
         out << "    sched_error[gid] = 0u;\n";
         for (const auto& name : late_nets) {
@@ -28191,6 +28205,15 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           out << "      }\n";
         }
         out << "      if (have_time) {\n";
+        out << "        if ((sched_flags[gid] & GPGA_SCHED_FLAG_HOLD_TIME) != 0u) {\n";
+        out << "          if ((sched_flags[gid] & GPGA_SCHED_FLAG_TIME_HELD) == 0u) {\n";
+        out << "            // The host records what this time has come to.\n";
+        out << "            sched_flags[gid] |= GPGA_SCHED_FLAG_TIME_HELD;\n";
+        out << "            steps = 0u;\n";
+        out << "            continue;\n";
+        out << "          }\n";
+        out << "          sched_flags[gid] &= ~GPGA_SCHED_FLAG_TIME_HELD;\n";
+        out << "        }\n";
           out << "        sched_time[gid] = next_time;\n";
           out << "        __gpga_time = next_time;\n";
           out << "        #pragma clang loop unroll(disable)\n";
@@ -40235,7 +40258,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "    sched_phase[gid] = GPGA_SCHED_PHASE_ACTIVE;\n";
       out << "    uint __gpga_prev_flags = sched_flags[gid];\n";
       out << "    sched_flags[gid] = (__gpga_prev_flags & (GPGA_SCHED_FLAG_VM_DEBUG |\n";
-      out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
+      out << "                                          GPGA_SCHED_FLAG_EXEC_READY |\n"
+               "                                          GPGA_SCHED_FLAG_HOLD_TIME))\n";
       out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
       out << "    sched_error[gid] = 0u;\n";
       for (const auto& name : late_nets) {
@@ -45117,6 +45141,15 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "      }\n";
       }
       out << "      if (have_time) {\n";
+        out << "        if ((sched_flags[gid] & GPGA_SCHED_FLAG_HOLD_TIME) != 0u) {\n";
+        out << "          if ((sched_flags[gid] & GPGA_SCHED_FLAG_TIME_HELD) == 0u) {\n";
+        out << "            // The host records what this time has come to.\n";
+        out << "            sched_flags[gid] |= GPGA_SCHED_FLAG_TIME_HELD;\n";
+        out << "            steps = 0u;\n";
+        out << "            continue;\n";
+        out << "          }\n";
+        out << "          sched_flags[gid] &= ~GPGA_SCHED_FLAG_TIME_HELD;\n";
+        out << "        }\n";
         out << "        sched_time[gid] = next_time;\n";
         out << "        __gpga_time = next_time;\n";
         out << "        #pragma clang loop unroll(disable)\n";

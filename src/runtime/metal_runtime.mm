@@ -1885,7 +1885,12 @@ bool MetalRuntime::Initialize(std::string* error) {
       impl_->sched_ready_dispatch_tg = *override_size;
     }
     if (auto residency_pref = EnvTriState("METALFPGA_RESIDENCY_SET")) {
-      impl_->use_residency_set = *residency_pref;
+      // Metal 4 finds no buffer that is not in a residency set.
+      impl_->use_residency_set = true;
+      if (!*residency_pref) {
+        std::cerr << "METALFPGA_RESIDENCY_SET=0 is ignored: Metal 4 cannot do "
+                     "without.\n";
+      }
     } else {
       impl_->use_residency_set = true;
     }
@@ -2714,6 +2719,12 @@ bool MetalRuntime::PrecompileKernels(const std::vector<std::string>& names,
     }
   }
   return true;
+}
+
+size_t MetalRuntime::MaxBufferLength() const {
+  return impl_ && impl_->device
+             ? static_cast<size_t>([impl_->device maxBufferLength])
+             : 0u;
 }
 
 MetalBuffer MetalRuntime::CreateBuffer(size_t length,

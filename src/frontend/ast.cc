@@ -179,6 +179,7 @@ std::unique_ptr<Expr> CloneExpr(const Expr& expr) {
   out->base_char = expr.base_char;
   out->is_signed = expr.is_signed;
   out->is_real_literal = expr.is_real_literal;
+  out->is_unsized = expr.is_unsized;
   out->op = expr.op;
   out->unary_op = expr.unary_op;
   out->msb = expr.msb;
@@ -741,7 +742,8 @@ bool EvalConstExpr4State(const Expr& expr,
           FourStateValue left_raw = ResizeValue(lhs, width);
           FourStateValue right_raw = ResizeValue(rhs, width);
           uint64_t val_diff =
-              (left_raw.value_bits ^ right_raw.value_bits) & mask;
+              (left_raw.value_bits ^ right_raw.value_bits) & mask &
+              ~(left_raw.x_bits | left_raw.z_bits);
           uint64_t x_diff = (left_raw.x_bits ^ right_raw.x_bits) & mask;
           uint64_t z_diff = (left_raw.z_bits ^ right_raw.z_bits) & mask;
           bool equal = (val_diff | x_diff | z_diff) == 0;

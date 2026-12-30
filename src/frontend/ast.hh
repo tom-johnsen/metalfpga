@@ -89,6 +89,8 @@ struct Switch {
   SwitchKind kind = SwitchKind::kTran; ///< Primitive kind.
   std::string a; ///< First terminal.
   std::string b; ///< Second terminal.
+  std::shared_ptr<Expr> a_bit; ///< Bit of the first terminal, if only one.
+  std::shared_ptr<Expr> b_bit; ///< Bit of the second terminal, if only one.
   std::unique_ptr<Expr> control; ///< Control expression.
   std::unique_ptr<Expr> control_n; ///< Complement control expression.
   Strength strength0 = Strength::kStrong; ///< Strength for driving 0.
@@ -155,6 +157,7 @@ struct Expr {
   char base_char = 'd'; ///< Base character (b, o, d, h).
   bool is_signed = false; ///< Signedness flag.
   bool is_real_literal = false; ///< True for real literals.
+  bool is_unsized = false; ///< Literal without a size: x or z on top goes on.
   char op = 0; ///< Binary operator token.
   char unary_op = 0; ///< Unary operator token.
   std::unique_ptr<Expr> operand; ///< Operand for unary operations.
@@ -177,6 +180,12 @@ struct Expr {
   int repeat = 1; ///< Repeat count for concatenation.
   std::unique_ptr<Expr> repeat_expr; ///< Repeat count expression.
   std::vector<std::unique_ptr<Expr>> call_args; ///< Call arguments.
+
+  /// Answers to "is it real?" that elaboration and the generator keep, so that
+  /// long expressions are not walked through again for each of their parts.
+  /// -1: not asked yet. Copies ask anew.
+  mutable signed char real_when_sized = -1;
+  mutable signed char real_when_emitted = -1;
 
   /// True if X bits are present.
   bool HasX() const { return x_bits != 0; }
@@ -244,6 +253,8 @@ struct Assign {
   int lhs_msb = 0; ///< Constant MSB for LHS range.
   int lhs_lsb = 0; ///< Constant LSB for LHS range.
   bool lhs_has_range = false; ///< True if LHS has an explicit range.
+  bool is_mos = false; ///< "gate ? source : z", with the source's strength.
+  bool is_resistive = false; ///< And weaker than the source.
   /// The range as written; elaboration works the numbers above out from it
   /// with the parameters of the instance.
   std::shared_ptr<Expr> lhs_msb_expr;

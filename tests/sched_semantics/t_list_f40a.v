@@ -1,0 +1,20 @@
+module t_list_f40a;
+  integer i, n, k;
+  reg [3:0] j;
+  initial begin n = 0;
+  k = 7;
+  for (i = 0;
+  i < k;
+  i = i + 1) n = n + i;
+  $display("n %0d", n);
+  n = 0;
+  for (i = 0;
+  i < 20000;
+  i = i + 1) n = n + (i & 1);
+  $display("n %0d %0d", n, i);
+  n = 0;
+  for (j = 5;
+  j < 8;
+  j = j - 1) n = n + 1;
+  $display("n %0d %0d", n, j);
+  end endmodule

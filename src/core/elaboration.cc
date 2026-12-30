@@ -6,6 +6,8 @@
 #include <cstring>
 #include <functional>
 #include <queue>
+#include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2957,6 +2959,7 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
   out->base_char = expr.base_char;
   out->is_signed = expr.is_signed;
   out->is_real_literal = expr.is_real_literal;
+  out->is_unsized = expr.is_unsized;
   out->op = expr.op;
   out->unary_op = expr.unary_op;
 
@@ -6237,6 +6240,8 @@ bool ValidateSwitches(const Module& flat, Diagnostics* diagnostics) {
                        "unknown switch terminal '" + sw.b + "'");
       return false;
     }
+    a_width = sw.a_bit ? 1 : a_width;
+    b_width = sw.b_bit ? 1 : b_width;
     if (a_width != b_width) {
       diagnostics->Add(Severity::kError,
                        "switch terminals '" + sw.a + "' and '" + sw.b +
@@ -6822,6 +6827,8 @@ Assign CopyDriver(const Assign& from) {
   to.is_derived = from.is_derived;
   to.origin_depth = from.origin_depth;
   to.delay = from.delay;
+  to.is_mos = from.is_mos;
+  to.is_resistive = from.is_resistive;
   return to;
 }
 
@@ -6829,96 +6836,339 @@ Assign CopyDriver(const Assign& from) {
 /// well, for as long as the switches between them conduct. The strengths of the
 /// drivers then decide as on any net.
 void JoinSwitchedNets(Module* flat) {
+  using Node = std::pair<std::string, int>;  // a bit; -1: the net as a whole
   struct Edge {
-    std::string to;
+    Node to;
     std::shared_ptr<Expr> when;  // none: always
+    bool resistive = false;
   };
-  std::unordered_map<std::string, std::vector<Edge>> joined;
+  // A transistor that passes on a net with drivers of its own passes on how
+  // strong they are; any other source is as strong as a gate.
+  std::unordered_set<std::string> driven;
+  for (const auto& assign : flat->assigns) {
+    driven.insert(assign.lhs);
+  }
+  auto source_of = [&](const Assign& assign, std::string* name, int* bit) {
+    if (!assign.is_mos || assign.delay || !assign.rhs ||
+        assign.rhs->kind != ExprKind::kTernary) {
+      return false;
+    }
+    const Expr& from = *assign.rhs->then_expr;
+    *bit = -1;
+    if (from.kind == ExprKind::kIdentifier) {
+      *name = from.ident;
+    } else if ((from.kind == ExprKind::kSelect && !from.has_range) ||
+               from.kind == ExprKind::kIndex) {
+      int64_t value = 0;
+      const auto& index =
+          from.kind == ExprKind::kIndex ? from.index : from.msb_expr;
+      if (!from.base || from.base->kind != ExprKind::kIdentifier || !index ||
+          !gpga::EvalConstExpr(*index, {}, &value, nullptr)) {
+        return false;
+      }
+      *name = from.base->ident;
+      *bit = static_cast<int>(value);
+    } else {
+      return false;
+    }
+    const Net* net = FindNet(*flat, *name);
+    return net && net->type != NetType::kReg && net->array_size == 0 &&
+           driven.count(*name) > 0;
+  };
   auto truth = [](const Expr& control, bool inverted) {
     auto on = MakeUnaryExpr('!', gpga::CloneExpr(control));
     return inverted ? std::move(on) : MakeUnaryExpr('!', std::move(on));
   };
+  auto bit_of = [](const std::shared_ptr<Expr>& bit) {
+    return bit ? static_cast<int>(bit->number) : -1;
+  };
+  // Nets are taken apart only where a switch takes hold of single bits.
+  bool by_bits = false;
   for (const auto& sw : flat->switches) {
-    std::shared_ptr<Expr> when;
-    switch (sw.kind) {
-      case SwitchKind::kTran:
-        break;
-      case SwitchKind::kTranif1:
-      case SwitchKind::kTranif0:
-        when = truth(*sw.control, sw.kind == SwitchKind::kTranif0);
-        break;
-      case SwitchKind::kCmos: {  // from b to a only
-        Assign assign;
-        assign.lhs = sw.a;
-        assign.rhs = MakeTernaryExpr(
-            MakeBinaryExpr('O', truth(*sw.control, false),
-                           truth(*sw.control_n, true)),
-            MakeIdentifierExpr(sw.b), MakeFloating(SignalWidth(*flat, sw.a)));
-        flat->assigns.push_back(std::move(assign));
-        continue;
+    by_bits = by_bits || sw.a_bit || sw.b_bit;
+  }
+  bool any = !flat->switches.empty();
+  for (auto& assign : flat->assigns) {
+    std::string name;
+    int bit = 0;
+    if (source_of(assign, &name, &bit)) {
+      any = true;
+      by_bits = by_bits || bit >= 0 || assign.lhs_has_range;
+    } else if (assign.is_mos) {
+      assign.is_mos = false;
+      if (assign.is_resistive) {
+        assign.has_strength = true;
+        assign.strength0 = assign.strength1 = Strength::kPull;
       }
     }
-    joined[sw.a].push_back(Edge{sw.b, when});
-    joined[sw.b].push_back(Edge{sw.a, when});
   }
-  flat->switches.clear();
-  if (joined.empty()) {
+  if (!any) {
     return;
   }
-  std::vector<Assign> more;
-  for (const auto& assign : flat->assigns) {
-    if (joined.count(assign.lhs) == 0) {
+  std::map<Node, std::vector<Edge>> joined;
+  std::unordered_set<std::string> nets;
+  auto part = [&](const std::string& name, int bit) {
+    auto expr = MakeIdentifierExpr(name);
+    if (bit < 0) {
+      return expr;
+    }
+    auto select = MakeRangeSelectExpr(std::move(expr), bit, bit);
+    select->has_range = false;
+    return select;
+  };
+  for (const auto& sw : flat->switches) {
+    if (sw.kind == SwitchKind::kCmos) {  // from b to a only
+      Assign assign;
+      assign.lhs = sw.a;
+      const int width = sw.a_bit ? 1 : SignalWidth(*flat, sw.a);
+      if (sw.a_bit) {
+        assign.lhs_has_range = true;
+        assign.lhs_msb = assign.lhs_lsb = bit_of(sw.a_bit);
+      }
+      assign.rhs = MakeTernaryExpr(
+          MakeBinaryExpr('O', truth(*sw.control, false),
+                         truth(*sw.control_n, true)),
+          part(sw.b, bit_of(sw.b_bit)), MakeFloating(width));
+      flat->assigns.push_back(std::move(assign));
       continue;
     }
-    // Every way through the switches, without passing a net twice.
-    std::unordered_map<std::string, std::unique_ptr<Expr>> reached;
-    std::unordered_set<std::string> always;
-    std::unordered_set<std::string> passed = {assign.lhs};
-    std::function<void(const std::string&, const Expr*)> go =
-        [&](const std::string& from, const Expr* so_far) {
-          for (const auto& edge : joined[from]) {
-            if (passed.count(edge.to) > 0 || always.count(edge.to) > 0) {
-              continue;
-            }
-            std::unique_ptr<Expr> when =
-                so_far ? gpga::CloneExpr(*so_far) : nullptr;
-            if (edge.when) {
-              when = when ? MakeBinaryExpr('A', std::move(when),
-                                           gpga::CloneExpr(*edge.when))
-                          : gpga::CloneExpr(*edge.when);
-            }
-            passed.insert(edge.to);
-            go(edge.to, when.get());
-            passed.erase(edge.to);
-            if (!when) {
-              always.insert(edge.to);
-              reached[edge.to] = nullptr;
-            } else if (always.count(edge.to) == 0) {
-              auto& known = reached[edge.to];
-              known = known ? MakeBinaryExpr('O', std::move(known),
-                                             std::move(when))
-                            : std::move(when);
-            }
-          }
-        };
-    go(assign.lhs, nullptr);
-    for (auto& entry : reached) {
-      Assign copy = CopyDriver(assign);
-      copy.lhs = entry.first;
-      if (entry.second) {
-        const int width =
-            assign.lhs_has_range
-                ? std::abs(assign.lhs_msb - assign.lhs_lsb) + 1
-                : SignalWidth(*flat, assign.lhs);
-        copy.rhs = MakeTernaryExpr(std::move(entry.second),
-                                   std::move(copy.rhs), MakeFloating(width));
+    std::shared_ptr<Expr> when;
+    if (sw.kind != SwitchKind::kTran) {
+      when = truth(*sw.control, sw.kind == SwitchKind::kTranif0);
+    }
+    const int width =
+        sw.a_bit || sw.b_bit || !by_bits ? 1 : SignalWidth(*flat, sw.a);
+    for (int i = 0; i < width; ++i) {
+      const Node a{sw.a, sw.a_bit ? bit_of(sw.a_bit) : by_bits ? i : -1};
+      const Node b{sw.b, sw.b_bit ? bit_of(sw.b_bit) : by_bits ? i : -1};
+      joined[a].push_back(Edge{b, when});
+      joined[b].push_back(Edge{a, when});
+    }
+    nets.insert(sw.a);
+    nets.insert(sw.b);
+  }
+  flat->switches.clear();
+  std::vector<Assign> kept;
+  for (auto& assign : flat->assigns) {
+    std::string name;
+    int bit = 0;
+    if (!source_of(assign, &name, &bit)) {
+      kept.push_back(std::move(assign));
+      continue;
+    }
+    const int target =
+        assign.lhs_has_range ? assign.lhs_msb : by_bits ? 0 : -1;
+    const Node from{name, bit >= 0 ? bit : by_bits ? 0 : -1};
+    Edge edge{Node{assign.lhs, target}, truth(*assign.rhs->condition, false),
+              assign.is_resistive};
+    joined[from].push_back(std::move(edge));
+    nets.insert(name);
+  }
+  flat->assigns = std::move(kept);
+  auto weaker = [](Strength strength) {
+    switch (strength) {
+      case Strength::kSupply:
+      case Strength::kStrong:
+        return Strength::kPull;
+      case Strength::kPull:
+        return Strength::kWeak;
+      default:
+        return strength;
+    }
+  };
+  std::vector<Assign> more;
+  for (const auto& assign : flat->assigns) {
+    if (nets.count(assign.lhs) == 0) {
+      continue;
+    }
+    const int low = assign.lhs_has_range
+                        ? std::min(assign.lhs_msb, assign.lhs_lsb)
+                        : 0;
+    const int width = assign.lhs_has_range
+                          ? std::abs(assign.lhs_msb - assign.lhs_lsb) + 1
+                          : SignalWidth(*flat, assign.lhs);
+    for (int i = 0; i < (by_bits ? width : 1); ++i) {
+      const Node start{assign.lhs, by_bits ? low + i : -1};
+      if (joined.count(start) == 0) {
+        continue;
       }
-      more.push_back(std::move(copy));
+      // Every way through the switches, without passing a net twice.
+      using Goal = std::pair<Node, bool>;  // and: through a resistive one
+      std::map<Goal, std::unique_ptr<Expr>> reached;
+      std::set<Goal> always;
+      std::set<Node> passed = {start};
+      std::function<void(const Node&, const Expr*, bool)> go =
+          [&](const Node& from, const Expr* so_far, bool resistive) {
+            for (const auto& edge : joined[from]) {
+              const Goal goal{edge.to, resistive || edge.resistive};
+              if (passed.count(edge.to) > 0 || always.count(goal) > 0) {
+                continue;
+              }
+              std::unique_ptr<Expr> when =
+                  so_far ? gpga::CloneExpr(*so_far) : nullptr;
+              if (edge.when) {
+                when = when ? MakeBinaryExpr('A', std::move(when),
+                                             gpga::CloneExpr(*edge.when))
+                            : gpga::CloneExpr(*edge.when);
+              }
+              passed.insert(edge.to);
+              go(edge.to, when.get(), goal.second);
+              passed.erase(edge.to);
+              if (!when) {
+                always.insert(goal);
+                reached[goal] = nullptr;
+              } else if (always.count(goal) == 0) {
+                auto& known = reached[goal];
+                known = known ? MakeBinaryExpr('O', std::move(known),
+                                               std::move(when))
+                              : std::move(when);
+              }
+            }
+          };
+      go(start, nullptr, false);
+      for (auto& entry : reached) {
+        const Node& node = entry.first.first;
+        Assign copy = CopyDriver(assign);
+        copy.lhs = node.first;
+        if (entry.first.second) {
+          copy.has_strength = true;
+          copy.strength0 = weaker(copy.strength0);
+          copy.strength1 = weaker(copy.strength1);
+        }
+        if (by_bits) {
+          const bool whole = SignalWidth(*flat, copy.lhs) <= 1;
+          copy.lhs_has_range = !whole;
+          copy.lhs_msb = copy.lhs_lsb = whole ? 0 : node.second;
+          if (width > 1) {
+            copy.rhs = MakeRangeSelectExpr(
+                MakeCastExpr(std::move(copy.rhs), width, false), i, i);
+            copy.rhs->has_range = false;
+          }
+        }
+        if (entry.second) {
+          copy.rhs = MakeTernaryExpr(std::move(entry.second),
+                                     std::move(copy.rhs),
+                                     MakeFloating(by_bits ? 1 : width));
+        }
+        more.push_back(std::move(copy));
+      }
     }
   }
   for (auto& assign : more) {
     flat->assigns.push_back(std::move(assign));
   }
+}
+
+/// "force w = a;" on a wire: whoever reads the wire, gates included, gets the
+/// forced value as long as it holds.
+void ForceWires(Module* flat) {
+  std::unordered_map<std::string, std::pair<std::string, std::string>> forced;
+  std::function<void(std::vector<Statement>*,
+                     const std::function<void(Statement*)>&)>
+      walk = [&](std::vector<Statement>* statements,
+                 const std::function<void(Statement*)>& visit) {
+        for (auto& stmt : *statements) {
+          for (auto* body :
+               {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+                &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+                &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+                &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+            walk(body, visit);
+          }
+          for (auto& item : stmt.case_items) {
+            walk(&item.body, visit);
+          }
+          visit(&stmt);
+        }
+      };
+  std::vector<std::string> order;
+  auto find = [&](Statement* stmt) {
+    if (stmt->kind != StatementKind::kForce || stmt->is_procedural ||
+        forced.count(stmt->force_target) > 0) {
+      return;
+    }
+    const Net* net = FindNet(*flat, stmt->force_target);
+    if (net && net->type != NetType::kReg && net->array_size == 0) {
+      const std::string base = "__gpga_force" + std::to_string(order.size());
+      forced[net->name] = {base + "_on", base + "_value"};
+      order.push_back(net->name);
+    }
+  };
+  for (auto& block : flat->always_blocks) {
+    walk(&block.statements, find);
+  }
+  if (order.empty()) {
+    return;
+  }
+  auto set = [](const std::string& name, std::unique_ptr<Expr> value) {
+    Statement stmt;
+    stmt.kind = StatementKind::kAssign;
+    stmt.assign.lhs = name;
+    stmt.assign.rhs = std::move(value);
+    stmt.assign.nonblocking = false;
+    return stmt;
+  };
+  AlwaysBlock start;
+  start.edge = EdgeKind::kInitial;
+  start.is_decl_init = true;
+  for (const auto& name : order) {
+    const auto& names = forced[name];
+    Net free = *FindNet(*flat, name);
+    free.name = name + "__gpga_free";
+    Net on;
+    on.name = names.first;
+    on.type = NetType::kReg;
+    Net value = free;
+    value.name = names.second;
+    value.type = NetType::kReg;
+    value.delay = DriveDelay{};
+    for (auto& assign : flat->assigns) {
+      if (assign.lhs == name) {
+        assign.lhs = free.name;
+      }
+    }
+    Assign show;
+    show.lhs = name;
+    show.is_implicit = true;
+    show.rhs = MakeTernaryExpr(MakeIdentifierExpr(on.name),
+                               MakeIdentifierExpr(value.name),
+                               MakeIdentifierExpr(free.name));
+    flat->assigns.push_back(std::move(show));
+    for (auto& net : flat->nets) {
+      if (net.name == name) {
+        net.type = NetType::kWire;
+        net.delay = DriveDelay{};
+      }
+    }
+    start.statements.push_back(set(on.name, MakeNumberExprWidth(0u, 1)));
+    flat->nets.push_back(std::move(free));
+    flat->nets.push_back(std::move(on));
+    flat->nets.push_back(std::move(value));
+  }
+  auto change = [&](Statement* stmt) {
+    const bool force = stmt->kind == StatementKind::kForce;
+    if ((!force && stmt->kind != StatementKind::kRelease) ||
+        stmt->is_procedural) {
+      return;
+    }
+    auto it = forced.find(force ? stmt->force_target : stmt->release_target);
+    if (it == forced.end()) {
+      return;
+    }
+    Statement both;
+    both.kind = StatementKind::kBlock;
+    if (force) {
+      both.block.push_back(
+          set(it->second.second, std::move(stmt->assign.rhs)));
+    }
+    both.block.push_back(
+        set(it->second.first, MakeNumberExprWidth(force ? 1u : 0u, 1)));
+    *stmt = std::move(both);
+  };
+  for (auto& block : flat->always_blocks) {
+    walk(&block.statements, change);
+  }
+  flat->always_blocks.insert(flat->always_blocks.begin(), std::move(start));
 }
 
 /// A wire with a driver for all of it and one for a part, or with parts that
@@ -7881,6 +8131,8 @@ bool InlineModule(const Program& program, const Module& module,
     flattened.strength1 = assign.strength1;
     flattened.has_strength = assign.has_strength;
     flattened.is_implicit = assign.is_implicit;
+    flattened.is_mos = assign.is_mos;
+    flattened.is_resistive = assign.is_resistive;
     flattened.is_derived = assign.is_derived;
     flattened.origin_depth = origin_depth;
     if (!clone_delay(assign.delay, &flattened.delay)) {
@@ -7904,6 +8156,19 @@ bool InlineModule(const Program& program, const Module& module,
     flattened.kind = sw.kind;
     flattened.a = rename(sw.a);
     flattened.b = rename(sw.b);
+    for (int side = 0; side < 2; ++side) {
+      const auto& bit = side == 0 ? sw.a_bit : sw.b_bit;
+      if (bit) {
+        int64_t value = 0;
+        if (!EvalConstExprValueWithFunctions(*bit, params, module, &value,
+                                             diagnostics,
+                                             "the terminal of a switch")) {
+          return false;
+        }
+        (side == 0 ? flattened.a_bit : flattened.b_bit) =
+            MakeNumberExprSignedWidth(value, 32);
+      }
+    }
     flattened.strength0 = sw.strength0;
     flattened.strength1 = sw.strength1;
     flattened.has_strength = sw.has_strength;
@@ -8433,6 +8698,88 @@ bool InlineModule(const Program& program, const Module& module,
       }
 
       resolved_expr = SimplifyExpr(std::move(resolved_expr), *out);
+      if (child_port_dirs[port_name] == PortDir::kInout) {
+        // Both sides may drive: they are joined, bit by bit if need be.
+        struct Bit {
+          std::string name;
+          int bit = 0;
+        };
+        std::vector<Bit> bits;  // from the right
+        std::function<bool(const Expr&)> collect = [&](const Expr& expr) {
+          if (expr.kind == ExprKind::kConcat && expr.repeat == 1 &&
+              !expr.repeat_expr) {
+            for (size_t i = expr.elements.size(); i-- > 0;) {
+              if (!collect(*expr.elements[i])) {
+                return false;
+              }
+            }
+            return true;
+          }
+          if (expr.kind == ExprKind::kIdentifier) {
+            const int width = SignalWidth(*out, expr.ident);
+            for (int i = 0; i < width; ++i) {
+              bits.push_back(Bit{expr.ident, i});
+            }
+            return width > 0 && !IsArrayNet(*out, expr.ident, nullptr);
+          }
+          if (!expr.base || expr.base->kind != ExprKind::kIdentifier ||
+              IsArrayNet(*out, expr.base->ident, nullptr)) {
+            return false;
+          }
+          int msb = 0;
+          int lsb = 0;
+          if (expr.kind == ExprKind::kSelect) {
+            if (!ResolveSelectIndices(expr, params, &msb, &lsb, diagnostics,
+                                      "inout port connection")) {
+              return false;
+            }
+          } else if (expr.kind == ExprKind::kIndex && expr.index) {
+            int64_t index = 0;
+            if (!EvalConstExprWithParams(*expr.index, params, &index,
+                                         diagnostics, "inout port index")) {
+              return false;
+            }
+            msb = lsb = static_cast<int>(index);
+          } else {
+            return false;
+          }
+          for (int i = std::min(msb, lsb); i <= std::max(msb, lsb); ++i) {
+            bits.push_back(Bit{expr.base->ident, i});
+          }
+          return true;
+        };
+        if (!collect(*resolved_expr)) {
+          diagnostics->Add(Severity::kError,
+                           "inout port '" + port_name + "' of instance '" +
+                               inst.name + "' needs a net");
+          return false;
+        }
+        const int width = child_port_widths[port_name];
+        auto number = [](int value) {
+          return std::shared_ptr<Expr>(MakeNumberExprSignedWidth(value, 32));
+        };
+        if (resolved_expr->kind == ExprKind::kIdentifier &&
+            static_cast<int>(bits.size()) == width) {
+          Switch join;
+          join.a = port_signal;
+          join.b = resolved_expr->ident;
+          out->switches.push_back(std::move(join));
+          continue;
+        }
+        for (int i = 0; i < width && i < static_cast<int>(bits.size()); ++i) {
+          Switch join;
+          join.a = port_signal;
+          join.b = bits[static_cast<size_t>(i)].name;
+          if (width > 1) {
+            join.a_bit = number(i);
+          }
+          if (SignalWidth(*out, join.b) > 1) {
+            join.b_bit = number(bits[static_cast<size_t>(i)].bit);
+          }
+          out->switches.push_back(std::move(join));
+        }
+        continue;
+      }
       if (resolved_expr && resolved_expr->kind == ExprKind::kTernary &&
           resolved_expr->condition) {
         int64_t cond_value = 0;
@@ -8728,6 +9075,433 @@ std::unique_ptr<Expr> DrivenExpr(const Expr& expr) {
       return nullptr;
   }
 }
+
+/// "(a => y) = 3;": the module works y out as ever, and the world outside sees
+/// it later. Which path counts: the one whose input changed last, and of several
+/// the fastest.
+class PathDelays {
+ public:
+  PathDelays(Module* flat, bool enable_4state)
+      : flat_(flat), four_state_(enable_4state) {
+    if (const char* env = std::getenv("METALFPGA_SPECIFY_DELAY_SELECT")) {
+      which_ = env[0] == 'f' || env[0] == 'F' ||
+                       std::string(env).substr(0, 3) == "min"
+                   ? 0
+               : env[0] == 's' || env[0] == 'S' ||
+                       std::string(env).substr(0, 3) == "max"
+                   ? 2
+                   : 1;
+    }
+  }
+
+  void Run() {
+    std::vector<SpecifyPath> paths = std::move(flat_->specify_paths);
+    flat_->specify_paths.clear();
+    std::vector<std::string> order;
+    std::unordered_map<std::string, std::vector<const SpecifyPath*>> by_output;
+    for (const auto& path : paths) {
+      if (path.input_event.expr && !path.delays.empty() &&
+          FindNet(*flat_, path.target.lhs)) {
+        auto& list = by_output[path.target.lhs];
+        if (list.empty()) {
+          order.push_back(path.target.lhs);
+        }
+        list.push_back(&path);
+      }
+    }
+    for (const auto& output : order) {
+      Delay(output, by_output[output]);
+    }
+  }
+
+ private:
+  using ExprPtr = std::unique_ptr<Expr>;
+
+  std::string AddNet(const std::string& name, NetType type, int width) {
+    Net net;
+    net.name = name;
+    net.type = type;
+    net.width = width;
+    flat_->nets.push_back(std::move(net));
+    return name;
+  }
+
+  static ExprPtr Bit(char value) {
+    auto bit = MakeNumberExprWidth(value == '1' ? 1u : 0u, 1);
+    bit->has_base = true;
+    bit->base_char = 'b';
+    if (value == 'x') {
+      bit->x_bits = 1u;
+    } else if (value == 'z') {
+      bit->z_bits = 1u;
+    }
+    return bit;
+  }
+
+  static ExprPtr Is(const std::string& name, char value) {
+    return MakeBinaryExpr('C', MakeIdentifierExpr(name), Bit(value));
+  }
+
+  static ExprPtr Select(const Expr& value, int bit) {
+    auto select = std::make_unique<Expr>();
+    select->kind = ExprKind::kSelect;
+    select->base = gpga::CloneExpr(value);
+    select->msb = select->lsb = bit;
+    select->msb_expr = MakeNumberExpr(static_cast<uint64_t>(bit));
+    select->lsb_expr = MakeNumberExpr(static_cast<uint64_t>(bit));
+    return select;
+  }
+
+  static Statement Set(const std::string& name, ExprPtr value) {
+    Statement stmt;
+    stmt.kind = StatementKind::kAssign;
+    stmt.assign.lhs = name;
+    stmt.assign.rhs = std::move(value);
+    stmt.assign.nonblocking = false;
+    return stmt;
+  }
+
+  static Statement If(ExprPtr condition, std::vector<Statement> body) {
+    Statement stmt;
+    stmt.kind = StatementKind::kIf;
+    stmt.condition = std::move(condition);
+    stmt.then_branch = std::move(body);
+    return stmt;
+  }
+
+  static ExprPtr Extreme(char op, const Expr& a, const Expr& b) {
+    return MakeTernaryExpr(
+        MakeBinaryExpr(op, gpga::CloneExpr(a), gpga::CloneExpr(b)),
+        gpga::CloneExpr(a), gpga::CloneExpr(b));
+  }
+
+  const Expr& Number(const SpecifyPath& path, size_t index) const {
+    static const std::unique_ptr<Expr> zero = MakeNumberExprWidth(0u, 64);
+    const TimingCheckLimit& limit = path.delays[index];
+    const std::unique_ptr<Expr>* choices[] = {&limit.min, &limit.typ,
+                                              &limit.max};
+    for (const int i : {which_, 1, 0, 2}) {
+      if (*choices[i]) {
+        return **choices[i];
+      }
+    }
+    return *zero;
+  }
+
+  /// The delay from one of 0, 1, z to another, by the count of delays given.
+  const Expr& Known(const SpecifyPath& path, char from, char to) const {
+    const size_t count = path.delays.size();
+    if (count == 1) {
+      return Number(path, 0);
+    }
+    if (count == 2) {
+      return Number(path, to == '1' || (from == '0' && to == 'z') ? 0 : 1);
+    }
+    if (count < 6) {
+      return Number(path, to == '1' ? 0 : to == '0' ? 1 : 2);
+    }
+    const std::string key = {from, to};
+    const char* const order[] = {"01", "10", "0z", "z1", "1z", "z0"};
+    for (size_t i = 0; i < 6; ++i) {
+      if (key == order[i]) {
+        return Number(path, i);
+      }
+    }
+    return Number(path, 0);
+  }
+
+  ExprPtr Between(const SpecifyPath& path, const std::string& from,
+                  const std::string& to) const {
+    if (path.delays.size() == 1) {
+      return gpga::CloneExpr(Number(path, 0));
+    }
+    if (!four_state_) {
+      return MakeTernaryExpr(Is(to, '1'), gpga::CloneExpr(Known(path, '0', '1')),
+                             gpga::CloneExpr(Known(path, '1', '0')));
+    }
+    ExprPtr out = gpga::CloneExpr(Number(path, 0));
+    auto choose = [&](char a, char b, const Expr& delay) {
+      out = MakeTernaryExpr(MakeBinaryExpr('A', Is(from, a), Is(to, b)),
+                            gpga::CloneExpr(delay), std::move(out));
+    };
+    const std::string known = "01z";
+    for (const char a : known) {
+      for (const char b : known) {
+        if (a != b) {
+          choose(a, b, Known(path, a, b));
+        }
+      }
+    }
+    const char* const with_x[] = {"0x", "x1", "1x", "x0", "xz", "zx"};
+    for (size_t i = 0; i < 6; ++i) {
+      const char a = with_x[i][0];
+      const char b = with_x[i][1];
+      if (path.delays.size() >= 12) {
+        choose(a, b, Number(path, 6u + i));
+        continue;
+      }
+      // To x as fast as to any other value; from x as slow as from any.
+      ExprPtr most;
+      for (const char other : known) {
+        if (other == (b == 'x' ? a : b)) {
+          continue;
+        }
+        const Expr& delay =
+            b == 'x' ? Known(path, a, other) : Known(path, other, b);
+        most = most ? Extreme(b == 'x' ? '<' : '>', *most, delay)
+                    : gpga::CloneExpr(delay);
+      }
+      choose(a, b, *most);
+    }
+    return out;
+  }
+
+  void Delay(const std::string& output,
+             const std::vector<const SpecifyPath*>& paths) {
+    const Net* net = FindNet(*flat_, output);
+    const int width = std::max(net->width, 1);
+    const bool is_reg = net->type == NetType::kReg;
+    const std::string base = "__gpga_path" + std::to_string(count_++);
+    // What the module works out: a wire gets it under another name, so that the
+    // output itself is late; a variable stays, and the port shows the late one.
+    std::string source = output;
+    const std::string late = AddNet(base + "_late", NetType::kReg, width);
+    if (is_reg) {
+      for (auto& assign : flat_->assigns) {
+        if (assign.is_implicit && assign.rhs &&
+            assign.rhs->kind == ExprKind::kIdentifier &&
+            assign.rhs->ident == output) {
+          assign.rhs->ident = late;
+        }
+      }
+    } else {
+      source = AddNet(base + "_now", NetType::kWire, width);
+      for (auto& assign : flat_->assigns) {
+        if (assign.lhs == output) {
+          assign.lhs = source;
+        }
+      }
+      Assign show;
+      show.lhs = output;
+      show.rhs = MakeIdentifierExpr(late);
+      show.is_implicit = true;
+      flat_->assigns.push_back(std::move(show));
+    }
+    std::vector<std::string> pieces;
+    for (int bit = 0; bit < width; ++bit) {
+      pieces.push_back(DelayBit(base + "_" + std::to_string(bit), source, width,
+                                bit, paths));
+    }
+    Statement join;
+    join.kind = StatementKind::kAssign;
+    join.assign.lhs = late;
+    join.assign.nonblocking = false;
+    if (width == 1) {
+      join.assign.rhs = MakeIdentifierExpr(pieces[0]);
+    } else {
+      join.assign.rhs = std::make_unique<Expr>();
+      join.assign.rhs->kind = ExprKind::kConcat;
+      for (size_t i = pieces.size(); i-- > 0;) {
+        join.assign.rhs->elements.push_back(MakeIdentifierExpr(pieces[i]));
+      }
+    }
+    for (auto& known : flat_->nets) {
+      if (known.name == late) {
+        known.type = NetType::kWire;
+      }
+    }
+    Assign all;
+    all.lhs = late;
+    all.rhs = std::move(join.assign.rhs);
+    all.is_implicit = true;
+    flat_->assigns.push_back(std::move(all));
+  }
+
+  std::string DelayBit(const std::string& base, const std::string& output,
+                       int width, int bit,
+                       const std::vector<const SpecifyPath*>& paths) {
+    const std::string late = AddNet(base + "_late", NetType::kReg, 1);
+    const std::string now = AddNet(base + "_now", NetType::kWire, 1);
+    const std::string aim = AddNet("__gpga_held" + base + "_aim",
+                                   NetType::kReg, 1);
+    const std::string last = AddNet("__gpga_held" + base + "_last",
+                                    NetType::kReg, 64);
+    const std::string wait = AddNet("__gpga_held" + base + "_wait",
+                                    NetType::kReg, 64);
+    Assign follow;
+    follow.lhs = now;
+    follow.rhs = width == 1 ? MakeIdentifierExpr(output)
+                            : Select(*MakeIdentifierExpr(output), bit);
+    follow.is_implicit = true;
+    flat_->assigns.push_back(std::move(follow));
+
+    Statement event;
+    event.kind = StatementKind::kEventControl;
+    auto wake = [&](ExprPtr expr) {
+      EventItem item;
+      item.expr = std::move(expr);
+      event.event_items.push_back(std::move(item));
+    };
+    wake(MakeIdentifierExpr(now));
+    std::vector<Statement> body;
+    std::vector<Statement> start;
+    struct Active {
+      const SpecifyPath* path;
+      std::string time;
+      ExprPtr when;
+    };
+    std::vector<Active> active;
+    std::unordered_map<std::string, std::vector<const Expr*>> conditions;
+    for (const auto* path : paths) {
+      if (path->is_conditional && !path->is_ifnone && path->condition) {
+        conditions[Key(*path)].push_back(path->condition.get());
+      }
+    }
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const SpecifyPath& path = *paths[i];
+      const SequentialAssign& target = path.target;
+      if (target.lhs_has_range && !target.lhs_indexed_range &&
+          (bit < std::min(target.lhs_msb, target.lhs_lsb) ||
+           bit > std::max(target.lhs_msb, target.lhs_lsb))) {
+        continue;
+      }
+      if (target.lhs_index) {
+        int64_t index = 0;
+        if (gpga::EvalConstExpr(*target.lhs_index, {}, &index, nullptr) &&
+            index != bit) {
+          continue;
+        }
+      }
+      const std::string number = std::to_string(i);
+      ExprPtr input = gpga::CloneExpr(*path.input_event.expr);
+      int input_width = std::max(ExprWidth(*input, *flat_), 1);
+      if (path.kind == SpecifyPathKind::kParallel && input_width > 1 &&
+          input_width == width) {
+        input = Select(*input, bit);
+        input_width = 1;
+      }
+      const std::string seen = AddNet("__gpga_held" + base + "_seen" + number,
+                                      NetType::kReg, input_width);
+      const std::string time = AddNet("__gpga_held" + base + "_time" + number,
+                                      NetType::kReg, 64);
+      start.push_back(Set(time, MakeNumberExprWidth(0u, 64)));
+      ExprPtr changed = MakeUnaryExpr(
+          '!', MakeBinaryExpr('C', gpga::CloneExpr(*input),
+                              MakeIdentifierExpr(seen)));
+      if (path.input_event.edge == EventEdgeKind::kPosedge ||
+          path.input_event.edge == EventEdgeKind::kNegedge) {
+        const bool up = path.input_event.edge == EventEdgeKind::kPosedge;
+        ExprPtr from = Is(seen, up ? '0' : '1');
+        ExprPtr to = MakeBinaryExpr('C', gpga::CloneExpr(*input),
+                                    Bit(up ? '1' : '0'));
+        changed = MakeBinaryExpr(
+            'A', std::move(changed),
+            MakeBinaryExpr('O', std::move(from), std::move(to)));
+      }
+      std::vector<Statement> note;
+      auto tick = std::make_unique<Expr>();
+      tick->kind = ExprKind::kCall;
+      tick->ident = "$time";
+      note.push_back(Set(time, std::move(tick)));
+      body.push_back(If(std::move(changed), std::move(note)));
+      body.push_back(Set(seen, gpga::CloneExpr(*input)));
+      wake(std::move(input));
+      Active entry;
+      entry.path = &path;
+      entry.time = time;
+      if (path.is_ifnone) {
+        for (const auto* condition : conditions[Key(path)]) {
+          ExprPtr none = MakeUnaryExpr(
+              '!', MakeUnaryExpr('!', gpga::CloneExpr(*condition)));
+          none = MakeUnaryExpr(
+              '!', MakeBinaryExpr('C', std::move(none), Bit('1')));
+          entry.when = entry.when ? MakeBinaryExpr('A', std::move(entry.when),
+                                                   std::move(none))
+                                  : std::move(none);
+        }
+      } else if (path.condition) {
+        entry.when = MakeBinaryExpr(
+            'C',
+            MakeUnaryExpr('!',
+                          MakeUnaryExpr('!', gpga::CloneExpr(*path.condition))),
+            Bit('1'));
+      }
+      active.push_back(std::move(entry));
+    }
+    auto also = [](const ExprPtr& when, ExprPtr condition) {
+      return when ? MakeBinaryExpr('A', gpga::CloneExpr(*when),
+                                   std::move(condition))
+                  : std::move(condition);
+    };
+    std::vector<Statement> hand;
+    hand.push_back(Set(last, MakeNumberExprWidth(0u, 64)));
+    for (const auto& entry : active) {
+      std::vector<Statement> later;
+      later.push_back(Set(last, MakeIdentifierExpr(entry.time)));
+      hand.push_back(If(also(entry.when,
+                             MakeBinaryExpr('>', MakeIdentifierExpr(entry.time),
+                                            MakeIdentifierExpr(last))),
+                        std::move(later)));
+    }
+    hand.push_back(Set(wait, MakeNumberExprWidth(~0ull, 64)));
+    for (const auto& entry : active) {
+      ExprPtr delay = Between(*entry.path, aim, now);
+      std::vector<Statement> faster;
+      faster.push_back(Set(wait, gpga::CloneExpr(*delay)));
+      hand.push_back(
+          If(also(entry.when,
+                  MakeBinaryExpr(
+                      'A',
+                      MakeBinaryExpr('E', MakeIdentifierExpr(entry.time),
+                                     MakeIdentifierExpr(last)),
+                      MakeBinaryExpr('<', gpga::CloneExpr(*delay),
+                                     MakeIdentifierExpr(wait)))),
+             std::move(faster)));
+    }
+    std::vector<Statement> none;
+    none.push_back(Set(wait, MakeNumberExprWidth(0u, 64)));
+    hand.push_back(If(MakeBinaryExpr('E', MakeIdentifierExpr(wait),
+                                     MakeNumberExprWidth(~0ull, 64)),
+                      std::move(none)));
+    hand.push_back(Set(aim, MakeIdentifierExpr(now)));
+    Statement over = Set(late, MakeIdentifierExpr(now));
+    over.assign.nonblocking = true;
+    over.assign.is_inertial = true;
+    over.assign.delay = MakeIdentifierExpr(wait);
+    hand.push_back(std::move(over));
+    body.push_back(If(MakeUnaryExpr('!', MakeBinaryExpr(
+                                             'C', MakeIdentifierExpr(now),
+                                             MakeIdentifierExpr(aim))),
+                      std::move(hand)));
+    Statement forever;
+    forever.kind = StatementKind::kForever;
+    forever.forever_body = std::move(body);
+    forever.forever_body.push_back(std::move(event));
+    AlwaysBlock process;
+    process.edge = EdgeKind::kInitial;
+    process.statements = std::move(start);
+    process.statements.push_back(std::move(forever));
+    flat_->always_blocks.push_back(std::move(process));
+    return late;
+  }
+
+  static std::string Key(const SpecifyPath& path) {
+    std::string key = path.target.lhs + "|";
+    std::unordered_set<std::string> names;
+    CollectIdentifiers(*path.input_event.expr, &names);
+    std::vector<std::string> sorted(names.begin(), names.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& name : sorted) {
+      key += name + ",";
+    }
+    return key + std::to_string(static_cast<int>(path.input_event.edge));
+  }
+
+  Module* flat_;
+  bool four_state_;
+  int which_ = 1;
+  int count_ = 0;
+};
 
 /// Gates, nets and assigns with a delay become a process: it waits for a new
 /// value, hands it over after the delay, and takes back the one that is still on
@@ -9192,9 +9966,166 @@ class ContextSizer {
     for (auto& task : module_->tasks) {
       DropUnreadLoopExits(&task.body);
     }
+    CutDeepOnes();
   }
 
  private:
+  using Keep = std::function<std::string(std::unique_ptr<Expr>)>;
+
+  /// Metal's compiler takes brackets that are 256 deep. An expression that goes
+  /// deeper is worked out in pieces; every part has its width by now.
+  static constexpr int kDeepest = 24;
+
+  int Cut(std::unique_ptr<Expr>* slot, const Keep& keep) {
+    if (!*slot) {
+      return 0;
+    }
+    Expr& expr = **slot;
+    int height = 0;
+    for (auto* part :
+         {&expr.operand, &expr.lhs, &expr.rhs, &expr.condition, &expr.then_expr,
+          &expr.else_expr, &expr.index}) {
+      height = std::max(height, Cut(part, keep));
+    }
+    if (expr.kind == ExprKind::kSelect || expr.kind == ExprKind::kIndex) {
+      if (expr.base && expr.base->kind != ExprKind::kIdentifier &&
+          expr.base->kind != ExprKind::kIndex) {
+        height = std::max(height, Cut(&expr.base, keep));
+      }
+    }
+    for (auto& element : expr.elements) {
+      height = std::max(height, Cut(&element, keep));
+    }
+    for (auto& arg : expr.call_args) {
+      height = std::max(height, Cut(&arg, keep));
+    }
+    if (++height < kDeepest || expr.kind == ExprKind::kNumber ||
+        expr.kind == ExprKind::kString || expr.kind == ExprKind::kCall) {
+      return height;
+    }
+    const std::string name = keep(std::move(*slot));
+    *slot = MakeIdentifierExpr(name);
+    return 1;
+  }
+
+  std::string AddPiece(const Expr& expr, NetType type) {
+    Net net;
+    net.type = type;
+    net.name = "__gpga_held_piece" + std::to_string(pieces_.size());
+    net.is_real = Real(expr);
+    net.width = net.is_real ? 64 : std::max(Width(expr), 1);
+    net.is_signed = net.is_real || Signed(expr);
+    signals_[net.name] = Signal{net.width, net.is_signed, net.is_real, false};
+    pieces_.push_back(net);
+    return net.name;
+  }
+
+  void CutDeepOnes() {
+    std::vector<Assign> more;
+    const Keep as_wire = [&](std::unique_ptr<Expr> expr) {
+      const std::string name = AddPiece(*expr, NetType::kWire);
+      Assign assign;
+      assign.lhs = name;
+      assign.rhs = std::move(expr);
+      assign.is_implicit = true;
+      more.push_back(std::move(assign));
+      return name;
+    };
+    for (auto& assign : module_->assigns) {
+      Cut(&assign.rhs, as_wire);
+    }
+    for (auto& block : module_->always_blocks) {
+      CutStatements(&block.statements, as_wire);
+    }
+    for (auto& assign : more) {
+      module_->assigns.push_back(std::move(assign));
+    }
+    for (auto& net : pieces_) {
+      module_->nets.push_back(std::move(net));
+    }
+  }
+
+  void CutStatements(std::vector<Statement>* statements, const Keep& as_wire) {
+    std::vector<Statement> out;
+    for (auto& stmt : *statements) {
+      std::vector<Statement> before;
+      const Keep as_step = [&](std::unique_ptr<Expr> expr) {
+        const std::string name = AddPiece(*expr, NetType::kReg);
+        Statement step;
+        step.kind = StatementKind::kAssign;
+        step.assign.lhs = name;
+        step.assign.rhs = std::move(expr);
+        step.assign.nonblocking = false;
+        before.push_back(std::move(step));
+        return name;
+      };
+      const bool later =
+          stmt.kind == StatementKind::kTaskCall &&
+          (stmt.task_name.find("monitor") != std::string::npos ||
+           stmt.task_name.find("strobe") != std::string::npos);
+      for (auto& arg : stmt.task_args) {
+        Cut(&arg, later ? as_wire : as_step);
+      }
+      for (auto* slot :
+           {&stmt.assign.rhs, &stmt.assign.lhs_index, &stmt.assign.lhs_msb_expr,
+            &stmt.assign.lhs_lsb_expr, &stmt.assign.delay, &stmt.condition,
+            &stmt.case_expr, &stmt.repeat_count, &stmt.delay}) {
+        Cut(slot, as_step);
+      }
+      for (auto& index : stmt.assign.lhs_indices) {
+        Cut(&index, as_step);
+      }
+      Cut(&stmt.wait_condition, as_wire);
+      Cut(&stmt.event_expr, as_wire);
+      for (auto& item : stmt.event_items) {
+        Cut(&item.expr, as_wire);
+      }
+      for (auto* body : Bodies(&stmt)) {
+        if (body != &stmt.fork_branches) {
+          CutStatements(body, as_wire);
+          continue;
+        }
+        for (auto& branch : *body) {  // stays one statement
+          std::vector<Statement> one;
+          one.push_back(std::move(branch));
+          CutStatements(&one, as_wire);
+          if (one.size() == 1) {
+            branch = std::move(one.front());
+          } else {
+            branch = Statement{};
+            branch.kind = StatementKind::kBlock;
+            branch.block = std::move(one);
+          }
+        }
+      }
+      for (auto& item : stmt.case_items) {
+        for (auto& label : item.labels) {
+          Cut(&label, as_step);
+        }
+        CutStatements(&item.body, as_wire);
+      }
+      if (stmt.while_condition) {  // worked out before every round
+        const size_t from = before.size();
+        Cut(&stmt.while_condition, as_step);
+        for (size_t i = from; i < before.size(); ++i) {
+          Statement again;
+          again.kind = StatementKind::kAssign;
+          again.assign.lhs = before[i].assign.lhs;
+          again.assign.rhs = gpga::CloneExpr(*before[i].assign.rhs);
+          again.assign.nonblocking = false;
+          stmt.while_body.push_back(std::move(again));
+        }
+      }
+      if (!before.empty()) {
+        for (auto& step : before) {
+          out.push_back(std::move(step));
+        }
+      }
+      out.push_back(std::move(stmt));
+    }
+    *statements = std::move(out);
+  }
+
   struct Signal {
     int width = 32;
     bool is_signed = false;
@@ -9228,6 +10159,13 @@ class ContextSizer {
   }
 
   bool Real(const Expr& expr) const {
+    if (expr.real_when_sized < 0) {
+      expr.real_when_sized = WorkOutReal(expr) ? 1 : 0;
+    }
+    return expr.real_when_sized == 1;
+  }
+
+  bool WorkOutReal(const Expr& expr) const {
     switch (expr.kind) {
       case ExprKind::kIdentifier:
         return Find(expr.ident).is_real;
@@ -9368,6 +10306,34 @@ return IsRealCall(expr.ident);
                     bool is_signed) {
     const int more = width - from;
     Expr& leaf = **expr;
+    if (leaf.kind == ExprKind::kNumber && leaf.is_unsized && from >= 32 &&
+        from <= 64 &&
+        (((leaf.x_bits | leaf.z_bits) >> (from - 1)) & 1u) != 0u) {
+      // 'hx and 'bz are as wide as whoever asks.
+      const bool is_x = ((leaf.x_bits >> (from - 1)) & 1u) != 0u;
+      const uint64_t fill =
+          MaskForWidth64(std::min(width, 64)) & ~MaskForWidth64(from);
+      (is_x ? leaf.x_bits : leaf.z_bits) |= fill;
+      leaf.has_width = true;
+      leaf.has_base = true;
+      leaf.is_signed = is_signed;
+      leaf.number_width = std::min(width, 64);
+      if (width > 64) {
+        auto bit = MakeNumberExprWidth(0u, 1);
+        (is_x ? bit->x_bits : bit->z_bits) = 1u;
+        bit->has_base = true;
+        auto row = std::make_unique<Expr>();
+        row->kind = ExprKind::kConcat;
+        row->repeat = width - 64;
+        row->elements.push_back(std::move(bit));
+        auto all = std::make_unique<Expr>();
+        all->kind = ExprKind::kConcat;
+        all->elements.push_back(std::move(row));
+        all->elements.push_back(std::move(*expr));
+        *expr = std::move(all);
+      }
+      return;
+    }
     if (leaf.kind == ExprKind::kNumber && from <= 64 &&
         (!is_signed ||
          (((leaf.value_bits | leaf.x_bits | leaf.z_bits) >> (from - 1)) & 1u) ==
@@ -9814,6 +10780,7 @@ return IsRealCall(expr.ident);
 
   Module* module_;
   static inline bool four_state_ = false;
+  std::vector<Net> pieces_;
   std::unordered_map<std::string, Signal> signals_;
   std::unordered_set<std::string> read_;
 };
@@ -10062,6 +11029,8 @@ bool Elaborate(const Program& program, const std::string& top_name,
   }
   SplitWireArrays(&flat);
   JoinSwitchedNets(&flat);
+  ForceWires(&flat);
+  PathDelays(&flat, enable_4state).Run();
   if (enable_4state) {
     WidenPartialDrivers(&flat);
   }

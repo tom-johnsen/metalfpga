@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -403,6 +404,13 @@ class Ranges {
         Add(port.name, std::move(shape));
       }
     }
+    for (const auto& param : module->parameters) {
+      Shape shape;
+      shape.bits = Make(param.msb_expr, param.lsb_expr);
+      if (shape.bits.odd) {
+        Add(param.name, std::move(shape));
+      }
+    }
   }
 
   void Run() {
@@ -424,6 +432,16 @@ class Ranges {
             *bound = Place(shape->bits, CloneExpr(**bound));
           }
         }
+      }
+    }
+    for (auto& sw : module_->switches) {
+      const Shape* a = sw.a_bit ? Find(sw.a) : nullptr;
+      const Shape* b = sw.b_bit ? Find(sw.b) : nullptr;
+      if (a) {
+        sw.a_bit = Place(a->bits, CloneExpr(*sw.a_bit));
+      }
+      if (b) {
+        sw.b_bit = Place(b->bits, CloneExpr(*sw.b_bit));
       }
     }
     for (auto& path : module_->specify_paths) {
@@ -980,9 +998,10 @@ class Follows {
         *stmt = Block(std::move(all));
       });
     }
-    for (auto& block : added_) {
-      module_->always_blocks.push_back(std::move(block));
-    }
+    // They wait before anybody changes anything.
+    module_->always_blocks.insert(module_->always_blocks.begin(),
+                                  std::make_move_iterator(added_.begin()),
+                                  std::make_move_iterator(added_.end()));
   }
 
  private:
@@ -1067,6 +1086,84 @@ class Follows {
   std::vector<AlwaysBlock> added_;
 };
 
+/// "fork : f ... join" with "disable f;": that ends every branch of it.
+class ForkNames {
+ public:
+  explicit ForkNames(Module* module) : module_(module) {}
+
+  void Run() {
+    for (auto& block : module_->always_blocks) {
+      Name(&block.statements);
+    }
+    for (auto& task : module_->tasks) {
+      Name(&task.body);
+    }
+    if (branches_.empty()) {
+      return;
+    }
+    for (auto& block : module_->always_blocks) {
+      End(&block.statements, "");
+    }
+    for (auto& task : module_->tasks) {
+      End(&task.body, "");
+    }
+  }
+
+ private:
+  void Name(std::vector<Statement>* statements) {
+    ForEachStatement(statements, [&](Statement* stmt) {
+      if (stmt->kind != StatementKind::kFork || stmt->block_label.empty()) {
+        return;
+      }
+      for (size_t i = 0; i < stmt->fork_branches.size(); ++i) {
+        const std::string label =
+            stmt->block_label + "__fork" + std::to_string(i);
+        std::vector<Statement> one;
+        one.push_back(std::move(stmt->fork_branches[i]));
+        stmt->fork_branches[i] = Block(std::move(one), label);
+        branches_[stmt->block_label].push_back(label);
+      }
+    });
+  }
+
+  void End(std::vector<Statement>* statements, const std::string& inside) {
+    for (auto& stmt : *statements) {
+      if (stmt.kind == StatementKind::kDisable) {
+        auto it = branches_.find(stmt.disable_target);
+        if (it == branches_.end()) {
+          continue;
+        }
+        std::vector<Statement> all;
+        for (int own = 0; own < 2; ++own) {  // the own branch ends last
+          for (const auto& label : it->second) {
+            if ((label == inside) == (own == 1)) {
+              Statement end;
+              end.kind = StatementKind::kDisable;
+              end.disable_target = label;
+              all.push_back(std::move(end));
+            }
+          }
+        }
+        stmt = Block(std::move(all));
+        continue;
+      }
+      for (auto* body : Bodies(&stmt)) {
+        if (body == &stmt.fork_branches) {
+          for (auto& branch : *body) {
+            End(&branch.block, branch.block_label.empty() ? inside
+                                                         : branch.block_label);
+          }
+        } else {
+          End(body, inside);
+        }
+      }
+    }
+  }
+
+  Module* module_;
+  std::unordered_map<std::string, std::vector<std::string>> branches_;
+};
+
 /// "disable b;" from another process ends b only while b runs, and a task that
 /// is called at two places is two blocks.
 class Aborts {
@@ -1105,7 +1202,13 @@ class Aborts {
             std::vector<std::string> outer) {
     for (auto& stmt : *statements) {
       if (stmt.kind == StatementKind::kFork) {
-        continue;  // branches are processes with labels of their own
+        // The label of a branch itself names the process that it is.
+        for (auto& branch : stmt.fork_branches) {
+          for (auto* body : Bodies(&branch)) {
+            Mark(body, targets, {});
+          }
+        }
+        continue;
       }
       std::vector<std::string> around = outer;
       const bool marked = stmt.kind == StatementKind::kBlock &&
@@ -2945,6 +3048,7 @@ bool LowerProgram(Program* program, const LowerOptions& options,
                   Diagnostics* diagnostics) {
   for (auto& module : program->modules) {
     Ranges(&module).Run();
+    ForkNames(&module).Run();
     Leaves(&module).Run();
     Follows(&module).Run();
   }

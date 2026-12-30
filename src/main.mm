@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "codegen/host_codegen.hh"
@@ -3040,7 +3042,8 @@ std::vector<FormatSpec> ParseFormatSpecs(const std::string& format) {
 /// the number of stored values, or EOF if the input ended before the first.
 int ScanFormatted(const std::string& format, const std::function<int()>& next,
                   const std::function<void(int)>& back,
-                  const std::function<bool(char, const std::string&)>& store) {
+                  const std::function<bool(char, const std::string&)>& store,
+                  const std::function<size_t(char)>& raw_bytes) {
   int stored = 0;
   bool converted = false;
   auto skip_space = [&]() {
@@ -3091,6 +3094,24 @@ int ScanFormatted(const std::string& format, const std::function<int()>& next,
     }
     const char spec = static_cast<char>(
         std::tolower(static_cast<unsigned char>(format[i])));
+    if (spec == 'u' || spec == 'z') {
+      const size_t count = raw_bytes(spec);
+      std::string bytes;
+      for (int c; bytes.size() < count && (c = next()) != EOF;) {
+        bytes.push_back(static_cast<char>(c));
+      }
+      if (bytes.size() < count) {
+        return converted ? stored : EOF;
+      }
+      converted = true;
+      if (!suppress) {
+        if (!store(spec, bytes)) {
+          return stored;
+        }
+        ++stored;
+      }
+      continue;
+    }
     if (width == 0u) {
       width = spec == 'c' ? 1u : std::numeric_limits<size_t>::max();
     }
@@ -4075,6 +4096,34 @@ std::string FormatWithSpec(const std::string& fmt,
       if (is_value && !sized) {
         width = static_cast<int>((arg.width + 7u) / 8u);  // "%0s" leaves it out
       }
+    } else if (spec == 'u' || spec == 'z') {
+      // The bits themselves, 32 at a time from the right; z also says which are
+      // x (both bits set) or z.
+      const auto& arg = args[arg_index];
+      const size_t words = (std::max<uint32_t>(arg.width, 1u) + 31u) / 32u;
+      auto word_of = [](uint64_t narrow, const std::vector<uint64_t>& wide,
+                        size_t index) {
+        const uint64_t both =
+            wide.empty() ? (index < 2u ? narrow : 0u)
+                         : (index / 2u < wide.size() ? wide[index / 2u] : 0u);
+        return static_cast<uint32_t>(both >> (index % 2u ? 32u : 0u));
+      };
+      auto put = [&](uint32_t word) {
+        for (int byte = 0; byte < 4; ++byte) {
+          text += static_cast<char>((word >> (8 * byte)) & 0xFFu);
+        }
+      };
+      for (size_t i = 0; i < words; ++i) {
+        const uint32_t val = word_of(arg.value, arg.wide_value, i);
+        const uint32_t xz = has_xz ? word_of(arg.xz, arg.wide_xz, i) : 0u;
+        if (spec == 'u') {
+          put(val & ~xz);
+        } else {
+          put(val ^ xz);
+          put(xz);
+        }
+      }
+      width = 0;
     } else if (spec == 'v') {
       const auto& arg = args[arg_index];
       uint32_t bits = std::max<uint32_t>(1u, std::min<uint32_t>(arg.width, 64u));
@@ -5731,7 +5780,13 @@ bool HandleServiceRecords(
   auto write_output_arg =
       [&](const gpga::ServiceArgView& arg, uint64_t value,
           const std::string& str_value,
-          const std::vector<uint64_t>* wide_words) -> bool {
+          const std::vector<uint64_t>* wide_words,
+          const std::vector<uint64_t>* xz_words = nullptr) -> bool {
+    auto xz_of = [&](size_t index) -> uint64_t {
+      return four_state && xz_words && index < xz_words->size()
+                 ? (*xz_words)[index]
+                 : 0ull;
+    };
     if (arg.kind != gpga::ServiceArgKind::kIdent) {
       return false;
     }
@@ -5755,14 +5810,15 @@ bool HandleServiceRecords(
       size_t word_count = SignalWordCount(*sig);
       for (size_t i = 0; i < word_count; ++i) {
         uint64_t word = (i < wide_words->size()) ? (*wide_words)[i] : 0ull;
-        if (!write_signal_word(*sig, 0u, i, word, 0ull)) {
+        if (!write_signal_word(*sig, 0u, i, word, xz_of(i))) {
           return false;
         }
       }
       return true;
     }
     uint64_t masked = value & MaskForWidth(width);
-    return write_signal_value(*sig, 0u, masked, 0ull);
+    return write_signal_value(*sig, 0u, masked,
+                              xz_of(0u) & MaskForWidth(width));
   };
   std::unordered_map<uint32_t, size_t> last_record_for_pid;
   last_record_for_pid.reserve(records.size());
@@ -6459,6 +6515,33 @@ bool HandleServiceRecords(
               }
             },
             [&](char spec, const std::string& token) {
+              if (spec == 'u' || spec == 'z') {
+                const size_t step = spec == 'u' ? 4u : 8u;
+                std::vector<uint64_t> val((token.size() / step + 1u) / 2u);
+                std::vector<uint64_t> xz(val.size());
+                auto word = [&](size_t at) {
+                  uint64_t bits = 0u;
+                  for (size_t byte = 0; byte < 4u; ++byte) {
+                    bits |= static_cast<uint64_t>(static_cast<unsigned char>(
+                                token[at + byte]))
+                            << (8u * byte);
+                  }
+                  return bits;
+                };
+                for (size_t i = 0; (i + 1u) * step <= token.size(); ++i) {
+                  const uint64_t a = word(i * step);
+                  const uint64_t b = spec == 'z' ? word(i * step + 4u) : 0u;
+                  const unsigned shift = i % 2u ? 32u : 0u;
+                  val[i / 2u] |= (a ^ b) << shift;
+                  xz[i / 2u] |= b << shift;
+                }
+                write_output_arg(rec.args[arg_index], val[0], "",
+                                 rec.args[arg_index].width > 64u ? &val
+                                                                 : nullptr,
+                                 &xz);
+                ++arg_index;
+                return true;
+              }
               while (arg_index < rec.args.size() &&
                      rec.args[arg_index].kind != gpga::ServiceArgKind::kIdent) {
                 ++arg_index;
@@ -6481,6 +6564,17 @@ bool HandleServiceRecords(
                                target_width > 64u ? &words : nullptr);
               ++arg_index;
               return true;
+            },
+            [&](char spec) -> size_t {
+              while (arg_index < rec.args.size() &&
+                     rec.args[arg_index].kind != gpga::ServiceArgKind::kIdent) {
+                ++arg_index;
+              }
+              const uint32_t bits = arg_index < rec.args.size()
+                                        ? rec.args[arg_index].width
+                                        : 32u;
+              return (std::max<uint32_t>(bits, 1u) + 31u) / 32u *
+                     (spec == 'u' ? 4u : 8u);
             });
         resume_if_waiting(rec, record_index,
                           stored < 0 ? 0xFFFFFFFFull
@@ -7420,9 +7514,28 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
   std::unordered_map<std::string, size_t> buffer_lengths;
   std::vector<gpga::BufferSpec> specs;
   if (has_sched) {
-    if (!gpga::BuildBufferSpecs(info, sched_kernel, sched, count,
-                                service_capacity, &specs, error)) {
-      return false;
+    // Nobody asked for a certain size of the output buffer: with very many
+    // instances it is smaller, and is emptied more often.
+    const bool pick_capacity = service_capacity == 0u;
+    if (pick_capacity) {
+      service_capacity = 1024u;
+    }
+    while (true) {
+      if (!gpga::BuildBufferSpecs(info, sched_kernel, sched, count,
+                                  service_capacity, &specs, error)) {
+        return false;
+      }
+      size_t service_bytes = 0u;
+      for (const auto& spec : specs) {
+        if (spec.name == "sched_service") {
+          service_bytes = spec.length;
+        }
+      }
+      if (!pick_capacity || service_capacity <= 32u ||
+          service_bytes <= runtime.MaxBufferLength() / 16u) {
+        break;
+      }
+      service_capacity /= 2u;
     }
     MergeSpecs(&buffer_lengths, specs);
   } else {
@@ -7450,6 +7563,22 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
   std::unordered_map<std::string, gpga::MetalBuffer> buffers;
   for (const auto& entry : buffer_lengths) {
     gpga::MetalBuffer buffer = runtime.CreateBuffer(entry.second, nullptr);
+    if (entry.second > 0u &&
+        (!buffer.contents() || buffer.length() < entry.second)) {
+      if (error) {
+        auto megabytes = [](size_t bytes) {
+          return std::to_string((bytes + 0xFFFFFu) >> 20u) + " MB";
+        };
+        *error = "no memory for " + entry.first + ": it needs " +
+                 megabytes(entry.second) + ", and the GPU takes at most " +
+                 megabytes(runtime.MaxBufferLength()) +
+                 " in one piece. Use a smaller --count" +
+                 (entry.first == "sched_service" ? " or --service-capacity"
+                                                 : "") +
+                 ".";
+      }
+      return false;
+    }
     if (buffer.contents()) {
       std::memset(buffer.contents(), 0, buffer.length());
     }
@@ -7542,15 +7671,19 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
   }
 
   const bool has_dumpvars = ModuleUsesDumpvars(module);
-  const uint32_t vcd_step_budget = (vcd_steps > 0u) ? vcd_steps : 1u;
+  // While waveforms are recorded, a dispatch ends before time moves on, so that
+  // the host sees every time as it has come to rest. --vcd-steps makes it stop
+  // more often than that.
   uint32_t effective_max_steps = max_steps;
-  // The small VCD step budget is only needed while a dump is active. VM
-  // processes block on $dumpvars (the dispatch yields exactly there), so for
-  // VM designs use the normal budget until the VCD starts. Non-VM processes
-  // do not block, so keep the conservative clamp for them.
-  const bool vcd_clamp_always = has_dumpvars && !sched.vm_enabled;
-  if (vcd_clamp_always) {
-    effective_max_steps = vcd_step_budget;
+  uint32_t* sched_flags = nullptr;
+  if (has_dumpvars) {
+    if (vcd_steps > 0u) {
+      effective_max_steps = vcd_steps;
+    }
+    auto flags_it = buffers.find("sched_flags");
+    if (flags_it != buffers.end()) {
+      sched_flags = static_cast<uint32_t*>(flags_it->second.contents());
+    }
   }
 
   auto params_it = buffers.find("params");
@@ -7667,10 +7800,14 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
     uint32_t last_status_val = std::numeric_limits<uint32_t>::max();
     bool service_overflow_seen = false;
     for (uint64_t iter = 0ull;; ++iter) {
-      if (sched_params && has_dumpvars) {
-        sched_params->max_steps = (vcd_clamp_always || vcd.active())
-                                      ? vcd_step_budget
-                                      : max_steps;
+      if (sched_flags) {
+        for (uint32_t gid = 0u; gid < count; ++gid) {
+          if (vcd.active()) {
+            sched_flags[gid] |= GPGA_SCHED_FLAG_HOLD_TIME;
+          } else {
+            sched_flags[gid] &= ~GPGA_SCHED_FLAG_HOLD_TIME;
+          }
+        }
       }
       if (sched_halt_mode && g_halt_request != 0) {
         for (uint32_t gid = 0; gid < count; ++gid) {
@@ -9669,7 +9806,46 @@ void DumpFlat(const gpga::ElaboratedDesign& design, std::ostream& os) {
 
 }  // namespace
 
+/// The compiler walks through expressions and statements as deep as they are
+/// nested. It does so on a stack that may grow to the size of the memory
+/// (nothing of it is taken before it is used).
+int RunCompiler(int argc, char** argv);
+
 int main(int argc, char** argv) {
+  struct Call {
+    int argc;
+    char** argv;
+    int result;
+  } call = {argc, argv, 1};
+  pthread_attr_t attributes;
+  pthread_attr_init(&attributes);
+  size_t bytes = 0;
+  size_t length = sizeof(bytes);
+  if (sysctlbyname("hw.memsize", &bytes, &length, nullptr, 0) != 0) {
+    bytes = size_t{1} << 30;
+  }
+  pthread_t thread;
+  while (bytes >= (size_t{1} << 23) &&
+         (pthread_attr_setstacksize(&attributes, bytes) != 0 ||
+          pthread_create(
+              &thread, &attributes,
+              [](void* data) -> void* {
+                auto* what = static_cast<Call*>(data);
+                what->result = RunCompiler(what->argc, what->argv);
+                return nullptr;
+              },
+              &call) != 0)) {
+    bytes /= 2u;
+  }
+  pthread_attr_destroy(&attributes);
+  if (bytes < (size_t{1} << 23)) {
+    return RunCompiler(argc, argv);
+  }
+  pthread_join(thread, nullptr);
+  return call.result;
+}
+
+int RunCompiler(int argc, char** argv) {
   if (argc < 2) {
     PrintUsage(argv[0]);
     return 2;
@@ -9697,9 +9873,9 @@ int main(int argc, char** argv) {
   bool run_source_bindings = false;
   uint32_t run_count = 1u;
   bool run_count_set = false;
-  uint32_t run_service_capacity = 1024u;
+  uint32_t run_service_capacity = 0u;  // 0: as it fits
   uint32_t run_max_steps = 1024u;
-  uint32_t run_max_proc_steps = 64u;
+  uint32_t run_max_proc_steps = 1024u;
   uint32_t run_dispatch_timeout_ms = 0u;
   size_t crlibm_compare_dispatch_chunk = 1000000u;
   bool crlibm_compare = false;

@@ -368,6 +368,8 @@ class MetalRuntime {
    * @return Created buffer handle.
    */
   MetalBuffer CreateBuffer(size_t length, const void* initial_data);
+  /// Bytes that one buffer can have at most on this GPU.
+  size_t MaxBufferLength() const;
   /**
    * @brief Encode an argument buffer for indirect bindings.
    *
