@@ -58,6 +58,9 @@ gpga_double gpga_double_atanh(gpga_double value);
 gpga_double gpga_double_atan2(gpga_double y, gpga_double x);
 gpga_double gpga_double_hypot(gpga_double x, gpga_double y);
 
+ulong gpga_real_test_unary(uint operation, ulong input_bits);
+ulong gpga_real_test_binary(uint operation, ulong input0_bits, ulong input1_bits);
+
 bool gpga_double_eq(gpga_double a, gpga_double b);
 bool gpga_double_lt(gpga_double a, gpga_double b);
 bool gpga_double_gt(gpga_double a, gpga_double b);

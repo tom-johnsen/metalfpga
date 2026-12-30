@@ -3388,6 +3388,10 @@ typedef constant scs* scs_const_ptr;
 /** @brief Single-element array wrapper used by SCS APIs. */
 typedef struct scs scs_t[1];
 
+// Forward declarations used by the tiny-argument trigpi paths.
+inline void scs_sin(scs_ptr x);
+inline void scs_tan_small(scs_ptr x);
+
 /** @brief Access result limb array. */
 #define R_HW result->h_word
 /** @brief Access result sign. */
@@ -5554,6 +5558,7 @@ inline gpga_double gpga_sinpi_rn(gpga_double x) {
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_sin(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d(&rh, result);
     return rh;
@@ -5611,10 +5616,11 @@ inline gpga_double gpga_sinpi_rd(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate sin(pi*x) in SCS before the final downward rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_sin(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_minf(&rh, result);
     return rh;
@@ -5666,10 +5672,11 @@ inline gpga_double gpga_sinpi_ru(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate sin(pi*x) in SCS before the final upward rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_sin(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_pinf(&rh, result);
     return rh;
@@ -5721,10 +5728,11 @@ inline gpga_double gpga_sinpi_rz(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate sin(pi*x) in SCS before the final toward-zero rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_sin(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_zero(&rh, result);
     return rh;
@@ -5975,9 +5983,10 @@ inline gpga_double gpga_tanpi_rn(gpga_double x) {
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
-    gpga_double z = gpga_double_zero(0u);
-    scs_get_d_nearest(&z, result);
-    return scs_tan_rn(z);
+    scs_tan_small(result);
+    gpga_double rh = gpga_double_zero(0u);
+    scs_get_d(&rh, result);
+    return rh;
   }
 
   gpga_double ch = gpga_double_zero(0u);
@@ -6038,10 +6047,11 @@ inline gpga_double gpga_tanpi_rd(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate tan(pi*x) in SCS before the final downward rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_tan_small(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_minf(&rh, result);
     return rh;
@@ -6105,10 +6115,11 @@ inline gpga_double gpga_tanpi_ru(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate tan(pi*x) in SCS before the final upward rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_tan_small(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_pinf(&rh, result);
     return rh;
@@ -6172,10 +6183,11 @@ inline gpga_double gpga_tanpi_rz(gpga_double x) {
   }
 
   if (absxhi <= 0x3e000000u) {
-    // SCS path keeps rounding exact for tiny normals.
+    // Evaluate tan(pi*x) in SCS before the final toward-zero rounding.
     scs_t result;
     scs_set_d(result, x);
     scs_mul(result, PiSCS_ptr, result);
+    scs_tan_small(result);
     gpga_double rh = gpga_double_zero(0u);
     scs_get_d_zero(&rh, result);
     return rh;
@@ -9462,6 +9474,31 @@ inline void scs_sin(scs_ptr x) {
   scs_mul(res_scs, res_scs, x2);
   for (int i = 1; i < (DEGREE_SIN_SCS - 1) / 2; ++i) {
     scs_set_const(coeff, sin_scs_poly_ptr + i);
+    scs_add(res_scs, coeff, res_scs);
+    scs_mul(res_scs, res_scs, x2);
+  }
+  scs_mul(res_scs, res_scs, x);
+  scs_add(x, x, res_scs);
+}
+
+/**
+ * @brief Compute tan(x) in SCS for an argument already known to be tiny.
+ *
+ * This is the polynomial core of scs_tan without argument reduction. The
+ * trigpi callers use it only after proving abs(pi*x) is far below pi/2.
+ *
+ * @param x Input and output SCS value.
+ */
+inline void scs_tan_small(scs_ptr x) {
+  scs_t res_scs;
+  scs_t x2;
+  scs_t coeff;
+  scs_square(x2, x);
+
+  scs_set_const(res_scs, tan_scs_poly_ptr);
+  scs_mul(res_scs, res_scs, x2);
+  for (int i = 1; i < (DEGREE_TAN_SCS - 1) / 2; ++i) {
+    scs_set_const(coeff, tan_scs_poly_ptr + i);
     scs_add(res_scs, coeff, res_scs);
     scs_mul(res_scs, res_scs, x2);
   }

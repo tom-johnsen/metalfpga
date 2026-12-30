@@ -1995,8 +1995,7 @@ bool MetalRuntime::CompileSource(const std::string& source,
     return false;
   }
   const bool needs_real_lib =
-      NeedsDynamicLibrary(source, "gpga_real_decl.h") ||
-      NeedsDynamicLibrary(source, "gpga_real.h");
+      NeedsDynamicLibrary(source, "gpga_real_decl.h");
   if (needs_real_lib) {
     if (!EnsureDynamicLibrary(impl_->compiler, "gpga_real",
                               "src/msl/gpga_real_lib.metal", include_paths,

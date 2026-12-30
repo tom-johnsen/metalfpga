@@ -31,6 +31,8 @@
 #include "frontend/verilog_parser.hh"
 #include "gpga_sched.h"
 #include "runtime/metal_runtime.hh"
+#include "tools/metal_crlibm_compare.hh"
+#include "tools/metal_real_throughput.hh"
 #include "utils/msl_naming.hh"
 #include "utils/diagnostics.hh"
 
@@ -57,7 +59,10 @@ void PrintUsage(const char* argv0) {
             << " [--verbose]"
             << " [--run] [--count N] [--service-capacity N]"
             << " [--max-steps N] [--max-proc-steps N]"
-            << " [--dispatch-timeout-ms N]"
+            << " [--dispatch-timeout-ms N] [--dispatch-chunk N]"
+            << " [--crlibm-compare funcs --mode rn|rd|ru|rz|all]"
+            << " [--metal-throughput funcs] [--throughput-rounds N]"
+            << " [--seed N] [--out-dir path]"
             << " [--run-verbose]"
             << " [--source-bindings]"
             << " [--vcd-dir <path>] [--vcd-steps N]"
@@ -9290,10 +9295,20 @@ int main(int argc, char** argv) {
   bool run_verbose = false;
   bool run_source_bindings = false;
   uint32_t run_count = 1u;
-  uint32_t run_service_capacity = 32u;
+  bool run_count_set = false;
+  uint32_t run_service_capacity = 1024u;
   uint32_t run_max_steps = 1024u;
   uint32_t run_max_proc_steps = 64u;
   uint32_t run_dispatch_timeout_ms = 0u;
+  size_t crlibm_compare_dispatch_chunk = 1000000u;
+  bool crlibm_compare = false;
+  bool metal_throughput = false;
+  uint64_t crlibm_compare_seed = 1u;
+  uint64_t metal_throughput_rounds = 1u;
+  std::string crlibm_compare_functions;
+  std::string metal_throughput_functions;
+  std::string crlibm_compare_modes = "rn";
+  std::string crlibm_compare_out_dir;
   std::string vcd_dir;
   uint32_t vcd_steps = 0u;
   std::vector<std::string> plusargs;
@@ -9349,6 +9364,44 @@ int main(int argc, char** argv) {
       return 0;
     } else if (arg == "--run") {
       run = true;
+    } else if (arg == "--crlibm-compare") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      crlibm_compare = true;
+      crlibm_compare_functions = argv[++i];
+    } else if (arg == "--metal-throughput") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      metal_throughput = true;
+      metal_throughput_functions = argv[++i];
+    } else if (arg == "--throughput-rounds") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      metal_throughput_rounds = std::stoull(argv[++i]);
+    } else if (arg == "--mode") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      crlibm_compare_modes = argv[++i];
+    } else if (arg == "--seed") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      crlibm_compare_seed = std::stoull(argv[++i]);
+    } else if (arg == "--out-dir") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      crlibm_compare_out_dir = argv[++i];
     } else if (arg == "--run-verbose") {
       run_verbose = true;
     } else if (arg == "--source-bindings") {
@@ -9359,6 +9412,7 @@ int main(int argc, char** argv) {
         return 2;
       }
       run_count = static_cast<uint32_t>(std::stoul(argv[++i]));
+      run_count_set = true;
       if (run_count == 0u) {
         run_count = 1u;
       }
@@ -9390,6 +9444,13 @@ int main(int argc, char** argv) {
       }
       run_dispatch_timeout_ms =
           static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (arg == "--dispatch-chunk") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      crlibm_compare_dispatch_chunk =
+          static_cast<size_t>(std::stoull(argv[++i]));
     } else if (arg == "--vcd-dir") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
@@ -9410,6 +9471,51 @@ int main(int argc, char** argv) {
     } else {
       input_paths.push_back(arg);
     }
+  }
+
+  if (crlibm_compare) {
+    if (metal_throughput || !input_paths.empty() || run || !msl_out.empty() ||
+        !host_out.empty() || !flat_out.empty() || dump_flat ||
+        !top_name.empty() || !sdf_path.empty()) {
+      std::cerr << "--crlibm-compare cannot be combined with Verilog inputs or run options\n";
+      return 2;
+    }
+    gpga::MetalCrlibmCompareOptions options;
+    options.count = run_count;
+    options.seed = crlibm_compare_seed;
+    options.functions = crlibm_compare_functions;
+    options.modes = crlibm_compare_modes;
+    options.out_dir = crlibm_compare_out_dir;
+    options.dispatch_chunk = crlibm_compare_dispatch_chunk;
+    options.dispatch_timeout_ms = run_dispatch_timeout_ms;
+    std::string error;
+    if (!gpga::RunMetalCrlibmCompare(options, &error)) {
+      std::cerr << "CRLIBM comparison failed: " << error << "\n";
+      return 1;
+    }
+    return 0;
+  }
+
+  if (metal_throughput) {
+    if (crlibm_compare || !input_paths.empty() || run || !msl_out.empty() ||
+        !host_out.empty() || !flat_out.empty() || dump_flat ||
+        !top_name.empty() || !sdf_path.empty()) {
+      std::cerr << "--metal-throughput cannot be combined with Verilog inputs, run options, or --crlibm-compare\n";
+      return 2;
+    }
+    gpga::MetalRealThroughputOptions options;
+    if (run_count_set) options.count = run_count;
+    options.rounds = metal_throughput_rounds;
+    options.seed = crlibm_compare_seed;
+    options.functions = metal_throughput_functions;
+    options.dispatch_chunk = crlibm_compare_dispatch_chunk;
+    options.dispatch_timeout_ms = run_dispatch_timeout_ms;
+    std::string error;
+    if (!gpga::RunMetalRealThroughput(options, &error)) {
+      std::cerr << "Metal throughput failed: " << error << "\n";
+      return 1;
+    }
+    return 0;
   }
 
   if (input_paths.empty()) {

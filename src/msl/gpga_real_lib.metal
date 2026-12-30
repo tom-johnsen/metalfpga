@@ -80,6 +80,9 @@
 #undef gpga_double_ge
 #undef gpga_double_is_zero
 
+#if 0
+#include "gpga_real_test_ops.h"
+
 gpga_double gpga_bits_to_real(ulong bits) {
   return gpga_real_impl_bits_to_real(bits);
 }
@@ -235,3 +238,97 @@ bool gpga_double_ge(gpga_double a, gpga_double b) {
 bool gpga_double_is_zero(gpga_double value) {
   return gpga_real_impl_double_is_zero(value);
 }
+
+ulong gpga_real_test_unary(uint operation, ulong input_bits) {
+  switch (operation) {
+    case GPGA_REAL_TEST_EXP_RN: return gpga_exp_rn(input_bits);
+    case GPGA_REAL_TEST_EXP_RD: return gpga_exp_rd(input_bits);
+    case GPGA_REAL_TEST_EXP_RU: return gpga_exp_ru(input_bits);
+    case GPGA_REAL_TEST_EXP_RZ: return gpga_exp_rz(input_bits);
+    case GPGA_REAL_TEST_LOG_RN: return gpga_log_rn(input_bits);
+    case GPGA_REAL_TEST_LOG_RD: return gpga_log_rd(input_bits);
+    case GPGA_REAL_TEST_LOG_RU: return gpga_log_ru(input_bits);
+    case GPGA_REAL_TEST_LOG_RZ: return gpga_log_rz(input_bits);
+    case GPGA_REAL_TEST_LOG2_RN: return gpga_log2_rn(input_bits);
+    case GPGA_REAL_TEST_LOG2_RD: return gpga_log2_rd(input_bits);
+    case GPGA_REAL_TEST_LOG2_RU: return gpga_log2_ru(input_bits);
+    case GPGA_REAL_TEST_LOG2_RZ: return gpga_log2_rz(input_bits);
+    case GPGA_REAL_TEST_LOG10_RN: return gpga_log10_rn(input_bits);
+    case GPGA_REAL_TEST_LOG10_RD: return gpga_log10_rd(input_bits);
+    case GPGA_REAL_TEST_LOG10_RU: return gpga_log10_ru(input_bits);
+    case GPGA_REAL_TEST_LOG10_RZ: return gpga_log10_rz(input_bits);
+    case GPGA_REAL_TEST_LOG1P_RN: return gpga_log1p_rn(input_bits);
+    case GPGA_REAL_TEST_LOG1P_RD: return gpga_log1p_rd(input_bits);
+    case GPGA_REAL_TEST_LOG1P_RU: return gpga_log1p_ru(input_bits);
+    case GPGA_REAL_TEST_LOG1P_RZ: return gpga_log1p_rz(input_bits);
+    case GPGA_REAL_TEST_EXPM1_RN: return gpga_expm1_rn(input_bits);
+    case GPGA_REAL_TEST_EXPM1_RD: return gpga_expm1_rd(input_bits);
+    case GPGA_REAL_TEST_EXPM1_RU: return gpga_expm1_ru(input_bits);
+    case GPGA_REAL_TEST_EXPM1_RZ: return gpga_expm1_rz(input_bits);
+    case GPGA_REAL_TEST_SIN_RN: return gpga_sin_rn(input_bits);
+    case GPGA_REAL_TEST_SIN_RD: return gpga_sin_rd(input_bits);
+    case GPGA_REAL_TEST_SIN_RU: return gpga_sin_ru(input_bits);
+    case GPGA_REAL_TEST_SIN_RZ: return gpga_sin_rz(input_bits);
+    case GPGA_REAL_TEST_COS_RN: return gpga_cos_rn(input_bits);
+    case GPGA_REAL_TEST_COS_RD: return gpga_cos_rd(input_bits);
+    case GPGA_REAL_TEST_COS_RU: return gpga_cos_ru(input_bits);
+    case GPGA_REAL_TEST_COS_RZ: return gpga_cos_rz(input_bits);
+    case GPGA_REAL_TEST_TAN_RN: return gpga_tan_rn(input_bits);
+    case GPGA_REAL_TEST_TAN_RD: return gpga_tan_rd(input_bits);
+    case GPGA_REAL_TEST_TAN_RU: return gpga_tan_ru(input_bits);
+    case GPGA_REAL_TEST_TAN_RZ: return gpga_tan_rz(input_bits);
+    case GPGA_REAL_TEST_ASIN_RN: return gpga_asin_rn(input_bits);
+    case GPGA_REAL_TEST_ASIN_RD: return gpga_asin_rd(input_bits);
+    case GPGA_REAL_TEST_ASIN_RU: return gpga_asin_ru(input_bits);
+    case GPGA_REAL_TEST_ASIN_RZ: return gpga_asin_rz(input_bits);
+    case GPGA_REAL_TEST_ACOS_RN: return gpga_acos_rn(input_bits);
+    case GPGA_REAL_TEST_ACOS_RD: return gpga_acos_rd(input_bits);
+    case GPGA_REAL_TEST_ACOS_RU: return gpga_acos_ru(input_bits);
+    case GPGA_REAL_TEST_ACOS_RZ: return gpga_acos_rz(input_bits);
+    case GPGA_REAL_TEST_ATAN_RN: return gpga_atan_rn(input_bits);
+    case GPGA_REAL_TEST_ATAN_RD: return gpga_atan_rd(input_bits);
+    case GPGA_REAL_TEST_ATAN_RU: return gpga_atan_ru(input_bits);
+    case GPGA_REAL_TEST_ATAN_RZ: return gpga_atan_rz(input_bits);
+    case GPGA_REAL_TEST_SINH_RN: return gpga_sinh_rn(input_bits);
+    case GPGA_REAL_TEST_SINH_RD: return gpga_sinh_rd(input_bits);
+    case GPGA_REAL_TEST_SINH_RU: return gpga_sinh_ru(input_bits);
+    case GPGA_REAL_TEST_SINH_RZ: return gpga_sinh_rz(input_bits);
+    case GPGA_REAL_TEST_COSH_RN: return gpga_cosh_rn(input_bits);
+    case GPGA_REAL_TEST_COSH_RD: return gpga_cosh_rd(input_bits);
+    case GPGA_REAL_TEST_COSH_RU: return gpga_cosh_ru(input_bits);
+    case GPGA_REAL_TEST_COSH_RZ: return gpga_cosh_rz(input_bits);
+    case GPGA_REAL_TEST_SINPI_RN: return gpga_sinpi_rn(input_bits);
+    case GPGA_REAL_TEST_SINPI_RD: return gpga_sinpi_rd(input_bits);
+    case GPGA_REAL_TEST_SINPI_RU: return gpga_sinpi_ru(input_bits);
+    case GPGA_REAL_TEST_SINPI_RZ: return gpga_sinpi_rz(input_bits);
+    case GPGA_REAL_TEST_COSPI_RN: return gpga_cospi_rn(input_bits);
+    case GPGA_REAL_TEST_COSPI_RD: return gpga_cospi_rd(input_bits);
+    case GPGA_REAL_TEST_COSPI_RU: return gpga_cospi_ru(input_bits);
+    case GPGA_REAL_TEST_COSPI_RZ: return gpga_cospi_rz(input_bits);
+    case GPGA_REAL_TEST_TANPI_RN: return gpga_tanpi_rn(input_bits);
+    case GPGA_REAL_TEST_TANPI_RD: return gpga_tanpi_rd(input_bits);
+    case GPGA_REAL_TEST_TANPI_RU: return gpga_tanpi_ru(input_bits);
+    case GPGA_REAL_TEST_TANPI_RZ: return gpga_tanpi_rz(input_bits);
+    case GPGA_REAL_TEST_ASINPI_RN: return gpga_asinpi_rn(input_bits);
+    case GPGA_REAL_TEST_ASINPI_RD: return gpga_asinpi_rd(input_bits);
+    case GPGA_REAL_TEST_ASINPI_RU: return gpga_asinpi_ru(input_bits);
+    case GPGA_REAL_TEST_ASINPI_RZ: return gpga_asinpi_rz(input_bits);
+    case GPGA_REAL_TEST_ACOSPI_RN: return gpga_acospi_rn(input_bits);
+    case GPGA_REAL_TEST_ACOSPI_RD: return gpga_acospi_rd(input_bits);
+    case GPGA_REAL_TEST_ACOSPI_RU: return gpga_acospi_ru(input_bits);
+    case GPGA_REAL_TEST_ACOSPI_RZ: return gpga_acospi_rz(input_bits);
+    case GPGA_REAL_TEST_ATANPI_RN: return gpga_atanpi_rn(input_bits);
+    case GPGA_REAL_TEST_ATANPI_RD: return gpga_atanpi_rd(input_bits);
+    case GPGA_REAL_TEST_ATANPI_RU: return gpga_atanpi_ru(input_bits);
+    case GPGA_REAL_TEST_ATANPI_RZ: return gpga_atanpi_rz(input_bits);
+    default: return 0ul;
+  }
+}
+
+ulong gpga_real_test_binary(uint operation, ulong input0_bits, ulong input1_bits) {
+  if (operation == GPGA_REAL_TEST_POW_RN) {
+    return gpga_pow_rn(input0_bits, input1_bits);
+  }
+  return 0ul;
+}
+#endif

@@ -48,9 +48,13 @@ target_compile_features(metalfpga PUBLIC cxx_std_17)
 
 add_executable(metalfpga_cli
   src/main.mm
+  src/tools/metal_crlibm_compare.mm
+  src/tools/metal_real_throughput.mm
 )
 
-target_link_libraries(metalfpga_cli PRIVATE metalfpga)
+target_include_directories(metalfpga_cli PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+)
 
 add_executable(metalfpga_smoke
   src/tools/metal_smoke.mm
@@ -102,6 +106,8 @@ target_compile_definitions(crlibm_ref PRIVATE
   SCS_NB_BITS=30
 )
 
+target_link_libraries(metalfpga_cli PRIVATE metalfpga crlibm_ref)
+
 add_executable(metalfpga_crlibm_compare
   src/tools/crlibm_compare.cc
 )
@@ -121,6 +127,19 @@ target_include_directories(metalfpga_trigpi_regression PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# The MPFR referee is optional: brew install mpfr pkg-config
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(MPFR QUIET IMPORTED_TARGET mpfr)
+  pkg_check_modules(GMP QUIET IMPORTED_TARGET gmp)
+endif()
+if(MPFR_FOUND AND GMP_FOUND)
+  add_executable(metalfpga_mpfr_verify
+    src/tools/mpfr_verify.cc
+  )
+  target_link_libraries(metalfpga_mpfr_verify PRIVATE PkgConfig::MPFR PkgConfig::GMP)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   add_test(
@@ -134,6 +153,9 @@ add_custom_target(metalfpga_tools ALL
   DEPENDS metalfpga_cli metalfpga_smoke metalfpga_crlibm_compare
           metalfpga_trigpi_regression
 )
+if(TARGET metalfpga_mpfr_verify)
+  add_dependencies(metalfpga_tools metalfpga_mpfr_verify)
+endif()
 
 if(APPLE)
   target_link_libraries(metalfpga PUBLIC "-framework Metal" "-framework Foundation")

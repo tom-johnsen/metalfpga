@@ -392,6 +392,13 @@ int main(int argc, char** argv) {
     csv << "func,mode,input0,input1,ref,got,ulp,status\n";
   }
 
+  std::ofstream mismatches(out_path / "mismatches.tsv");
+  if (!mismatches) {
+    std::cerr << "failed to open mismatches.tsv\n";
+    return 1;
+  }
+  mismatches << "seed\tfunction\tmode\tinput0\tinput1\tcrlibm\tgpga\tulp\tstatus\n";
+
   std::vector<UnarySpec> unary_specs = BuildUnarySpecs();
   std::vector<BinarySpec> binary_specs = BuildBinarySpecs();
 
@@ -466,6 +473,12 @@ int main(int argc, char** argv) {
           stat.pass += 1;
         } else {
           stat.fail += 1;
+          mismatches << seed << "\t" << spec.name << "\t" << ModeName(mode)
+                     << "\t" << HexU64(in_bits)
+                     << "\t0x0000000000000000"
+                     << "\t" << HexU64(ref_bits)
+                     << "\t" << HexU64(got_bits)
+                     << "\t" << ulp << "\t" << status << "\n";
           if (ulp > stat.max_ulp) {
             stat.max_ulp = ulp;
             stat.worst_input0 = in_bits;
@@ -527,6 +540,12 @@ int main(int argc, char** argv) {
         stat.pass += 1;
       } else {
         stat.fail += 1;
+        mismatches << seed << "\t" << spec.name << "\trn"
+                   << "\t" << HexU64(a_bits)
+                   << "\t" << HexU64(b_bits)
+                   << "\t" << HexU64(ref_bits)
+                   << "\t" << HexU64(got_bits)
+                   << "\t" << ulp << "\t" << status << "\n";
         if (ulp > stat.max_ulp) {
           stat.max_ulp = ulp;
           stat.worst_input0 = a_bits;

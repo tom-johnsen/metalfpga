@@ -116,7 +116,8 @@ Instead, the command should:
    artifact writer used by the host comparator.
 2. Create shared input and output `ulong` buffers through `MetalRuntime`.
 3. Compile a small generated MSL test kernel with `MTL4Compiler`.
-4. Link that kernel to the production `gpga_real` Metal dynamic library.
+4. Compile the production `gpga_real.h` implementation directly into the
+   focused test kernel.
 5. Dispatch one Metal thread per vector through `MTL4ComputeCommandEncoder`.
 6. Read raw output bits after `MetalRuntime::Dispatch` completes.
 7. Compare GPU bits to CRLIBM, then classify every disagreement with MPFR.
@@ -126,12 +127,9 @@ The runtime already uses `MTL4Compiler`, `MTL4CommandQueue`,
 The GPU harness must use those existing Metal 4 paths. It must not add a
 legacy Metal command path.
 
-The real dynamic-library interface currently exposes normal Verilog-facing
-operations but not all rounding-mode variants. Before the GPU command can be
-implemented, `gpga_real_lib.metal` and `gpga_real_decl.h` need a narrow
-test-facing dispatcher for the functions and modes covered by the comparator.
-The dispatcher accepts raw input bits and returns raw output bits, ensuring
-the harness performs no host or native floating-point conversion.
+Each focused kernel calls one GPGA operation and rounding mode directly from
+`gpga_real.h`. This keeps the Metal compiler's reachable code small and
+ensures the harness performs no host or native floating-point conversion.
 
 ## Acceptance Language
 
