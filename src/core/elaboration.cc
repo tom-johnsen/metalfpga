@@ -4423,6 +4423,185 @@ bool ExprIsAllowedIoIfCondition(const Expr& expr) {
          ExprIsNegatedIoCall(expr, "$feof");
 }
 
+// --- Plusargs hoisting --------------------------------------------------
+// $test$plusargs/$value$plusargs are answered by the host. Codegen handles
+// the standalone forms (`x = $test$plusargs(..)`, `if ([!]$test$plusargs(..))`)
+// as host services; inside a larger expression the call would otherwise be a
+// compile-time constant. Hoist each such call into a temporary assigned by its
+// own standalone statement immediately before the statement that uses it.
+bool ExprIsPlusargsCall(const Expr& expr) {
+  return expr.kind == ExprKind::kCall &&
+         (expr.ident == "$test$plusargs" || expr.ident == "$value$plusargs");
+}
+
+bool ExprContainsPlusargsCall(const Expr* expr) {
+  if (!expr) {
+    return false;
+  }
+  if (ExprIsPlusargsCall(*expr)) {
+    return true;
+  }
+  if (ExprContainsPlusargsCall(expr->operand.get()) ||
+      ExprContainsPlusargsCall(expr->lhs.get()) ||
+      ExprContainsPlusargsCall(expr->rhs.get()) ||
+      ExprContainsPlusargsCall(expr->condition.get()) ||
+      ExprContainsPlusargsCall(expr->then_expr.get()) ||
+      ExprContainsPlusargsCall(expr->else_expr.get()) ||
+      ExprContainsPlusargsCall(expr->base.get()) ||
+      ExprContainsPlusargsCall(expr->index.get()) ||
+      ExprContainsPlusargsCall(expr->msb_expr.get()) ||
+      ExprContainsPlusargsCall(expr->lsb_expr.get()) ||
+      ExprContainsPlusargsCall(expr->repeat_expr.get())) {
+    return true;
+  }
+  for (const auto& element : expr->elements) {
+    if (ExprContainsPlusargsCall(element.get())) {
+      return true;
+    }
+  }
+  for (const auto& arg : expr->call_args) {
+    if (ExprContainsPlusargsCall(arg.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct PlusargsHoister {
+  Module* module = nullptr;
+  std::unordered_set<std::string> used_names;
+  int counter = 0;
+
+  std::string NewTemp() {
+    std::string name;
+    do {
+      name = "__gpga_plusarg" + std::to_string(counter++);
+    } while (used_names.count(name) > 0u);
+    used_names.insert(name);
+    Net net;
+    net.type = NetType::kReg;
+    net.name = name;
+    net.width = 32;  // the functions return an integer
+    net.is_signed = true;
+    module->nets.push_back(std::move(net));
+    return name;
+  }
+
+  // Replace every plusargs call under *slot with a temporary; the standalone
+  // assignments computing them are appended to *pre in evaluation order.
+  void HoistExpr(std::unique_ptr<Expr>* slot, std::vector<Statement>* pre) {
+    if (!slot || !*slot) {
+      return;
+    }
+    Expr& expr = **slot;
+    if (ExprIsPlusargsCall(expr)) {
+      const std::string temp = NewTemp();
+      Statement assign;
+      assign.kind = StatementKind::kAssign;
+      assign.assign.lhs = temp;
+      assign.assign.nonblocking = false;
+      assign.assign.rhs = std::move(*slot);
+      pre->push_back(std::move(assign));
+      auto ident = std::make_unique<Expr>();
+      ident->kind = ExprKind::kIdentifier;
+      ident->ident = temp;
+      *slot = std::move(ident);
+      return;
+    }
+    HoistExpr(&expr.operand, pre);
+    HoistExpr(&expr.lhs, pre);
+    HoistExpr(&expr.rhs, pre);
+    HoistExpr(&expr.condition, pre);
+    HoistExpr(&expr.then_expr, pre);
+    HoistExpr(&expr.else_expr, pre);
+    HoistExpr(&expr.base, pre);
+    HoistExpr(&expr.index, pre);
+    HoistExpr(&expr.msb_expr, pre);
+    HoistExpr(&expr.lsb_expr, pre);
+    HoistExpr(&expr.repeat_expr, pre);
+    for (auto& element : expr.elements) {
+      HoistExpr(&element, pre);
+    }
+    for (auto& arg : expr.call_args) {
+      HoistExpr(&arg, pre);
+    }
+  }
+
+  // Statements that must run before `stmt` (in the same list).
+  std::vector<Statement> HoistStatement(Statement* stmt) {
+    std::vector<Statement> pre;
+    if (stmt->kind == StatementKind::kAssign && !stmt->is_procedural &&
+        stmt->assign.rhs && !ExprIsPlusargsCall(*stmt->assign.rhs) &&
+        ExprContainsPlusargsCall(stmt->assign.rhs.get())) {
+      HoistExpr(&stmt->assign.rhs, &pre);
+    } else if (stmt->kind == StatementKind::kIf && stmt->condition &&
+               ExprContainsPlusargsCall(stmt->condition.get()) &&
+               !ExprIsAllowedIoIfCondition(*stmt->condition)) {
+      HoistExpr(&stmt->condition, &pre);
+    }
+    return pre;
+  }
+
+  void HoistList(std::vector<Statement>* list) {
+    for (size_t i = 0; i < list->size(); ++i) {
+      HoistChildren(&(*list)[i]);
+      std::vector<Statement> pre = HoistStatement(&(*list)[i]);
+      if (pre.empty()) {
+        continue;
+      }
+      const size_t count = pre.size();
+      list->insert(list->begin() + static_cast<std::ptrdiff_t>(i),
+                   std::make_move_iterator(pre.begin()),
+                   std::make_move_iterator(pre.end()));
+      i += count;
+    }
+  }
+
+  void HoistChildren(Statement* stmt) {
+    HoistList(&stmt->then_branch);
+    HoistList(&stmt->else_branch);
+    HoistList(&stmt->block);
+    HoistList(&stmt->for_body);
+    HoistList(&stmt->while_body);
+    HoistList(&stmt->repeat_body);
+    HoistList(&stmt->delay_body);
+    HoistList(&stmt->event_body);
+    HoistList(&stmt->wait_body);
+    HoistList(&stmt->forever_body);
+    HoistList(&stmt->default_branch);
+    for (auto& item : stmt->case_items) {
+      HoistList(&item.body);
+    }
+    // Each fork branch is one process: wrap instead of adding branches.
+    for (auto& branch : stmt->fork_branches) {
+      HoistChildren(&branch);
+      std::vector<Statement> pre = HoistStatement(&branch);
+      if (pre.empty()) {
+        continue;
+      }
+      Statement wrapped;
+      wrapped.kind = StatementKind::kBlock;
+      wrapped.block = std::move(pre);
+      wrapped.block.push_back(std::move(branch));
+      branch = std::move(wrapped);
+    }
+  }
+};
+
+void HoistPlusargsCalls(Module* module) {
+  PlusargsHoister hoister;
+  hoister.module = module;
+  for (const auto& net : module->nets) {
+    hoister.used_names.insert(net.name);
+  }
+  for (auto& block : module->always_blocks) {
+    hoister.HoistList(&block.statements);
+  }
+  for (auto& task : module->tasks) {
+    hoister.HoistList(&task.body);
+  }
+}
+
 bool ExprIsAllowedIoWhileCondition(const Expr& expr) {
   if (ExprIsSingleIoCall(expr)) {
     return expr.ident == "$feof";
@@ -7388,6 +7567,7 @@ bool Elaborate(const Program& program, const std::string& top_name,
       }
     }
   }
+  HoistPlusargsCalls(&flat);
   for (const auto& block : flat.always_blocks) {
     for (const auto& stmt : block.statements) {
       if (!ValidateIoSystemFunctionUse(stmt, diagnostics)) {

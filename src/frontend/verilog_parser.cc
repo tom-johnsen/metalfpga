@@ -10119,7 +10119,12 @@ class Parser {
           complex_sensitivity = true;
         }
       } else {
-        edge = EdgeKind::kCombinational;
+        // `always @(x)`: a scheduled process that waits for x to change.
+        // Treating it as combinational logic re-evaluated on every update is
+        // only equivalent when the body reads exactly x and does not write
+        // what it reads; otherwise (e.g. `hits = hits + 1`) it retriggers
+        // itself, and it would also run at time 0, which Verilog does not.
+        complex_sensitivity = true;
       }
     }
     if (has_delay_control || implicit_forever) {

@@ -1736,6 +1736,44 @@ std::string SignedTypeForWidth(int width) {
   return (width > 32) ? "long" : "int";
 }
 
+// System tasks the host performs between dispatches whose effect later
+// statements depend on ($readmem*) or whose timing matters ($dumpvars starts
+// the VCD exactly here). The issuing process blocks until they are serviced.
+bool SystemTaskBlocksForHost(const std::string& name) {
+  return name == "$readmemh" || name == "$readmemb" || name == "$dumpvars" ||
+         name == "$dumpports";
+}
+
+// Expression that is true when an NBA shadow element differs from its
+// delta-start base copy in any plane (val and xz for 4-state). Used by the
+// scheduler NBA commit so that only elements actually written by an NBA are
+// committed; blocking writes made during the delta are preserved.
+std::string NbaElemChangedExpr(
+    const std::vector<std::pair<std::string, std::string>>& planes,
+    int width) {
+  std::string acc;
+  auto add = [&](const std::string& term) {
+    if (!acc.empty()) {
+      acc += " | ";
+    }
+    acc += term;
+  };
+  if (width > 64) {
+    const int words = (width + 63) / 64;
+    for (const auto& plane : planes) {
+      for (int k = 0; k < words; ++k) {
+        const std::string limb = ".w[" + std::to_string(k) + "]";
+        add("(" + plane.first + limb + " ^ " + plane.second + limb + ")");
+      }
+    }
+    return "((" + acc + ") != 0ul)";
+  }
+  for (const auto& plane : planes) {
+    add("(" + plane.first + " ^ " + plane.second + ")");
+  }
+  return "((" + acc + ") != 0u)";
+}
+
 std::string ZeroForWidth(int width) {
   if (width > 64) {
     return "gpga_wide_zero_" + std::to_string(width) + "()";
@@ -5884,11 +5922,44 @@ struct LvalueInfo {
   bool is_indexed_range = false;
 };
 
+// Element expression of a 2-state NBA shadow. With `nba_bitmap` (scheduler
+// only) a dirty-tracked array goes through gpga_nba_touch2, which marks the
+// element in the [W, 2W) half of its nbb_state bitmap.
+std::string NbaShadowElem2(
+    const std::string& name, const std::string& idx, const std::string& base,
+    bool use_next,
+    const std::unordered_map<std::string, int>* nba_bitmap) {
+  if (use_next && nba_bitmap) {
+    auto it = nba_bitmap->find(name);
+    if (it != nba_bitmap->end()) {
+      const std::string n_s = std::to_string(it->second) + "u";
+      const std::string bm = "(((device uint*)(nbb_" + MslName(name) +
+                             " + (gid * " + n_s + "))) + " +
+                             std::to_string((it->second + 31) / 32) + "u)";
+      return "gpga_nba_touch2(" + MslNameNext(name) + ", " + MslName(name) +
+             ", " + bm + ", gid * " + n_s + ", " + idx + ", " + n_s + ")";
+    }
+  }
+  return (use_next ? MslNameNext(name) : MslName(name)) + "[" + base + "]";
+}
+
 LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
                        const std::unordered_set<std::string>& locals,
                        const std::unordered_set<std::string>& regs,
-                       bool use_next) {
+                       bool use_next,
+                       const std::unordered_map<std::string, int>* nba_bitmap =
+                           nullptr) {
   LvalueInfo out;
+  // A single-index array element with a part-select (m[i][7:0]) goes
+  // through the multi-index path, which can range-select an element.
+  std::vector<const Expr*> lhs_idx_list;
+  for (const auto& idx_ptr : assign.lhs_indices) {
+    lhs_idx_list.push_back(idx_ptr.get());
+  }
+  if (lhs_idx_list.empty() && assign.lhs_index && assign.lhs_has_range &&
+      IsArrayNet(module, assign.lhs, nullptr, nullptr)) {
+    lhs_idx_list.push_back(assign.lhs_index.get());
+  }
   if (SignalIsReal(module, assign.lhs)) {
     if (assign.lhs_has_range) {
       return out;
@@ -5898,7 +5969,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
       return out;
     }
   }
-  if (!assign.lhs_indices.empty()) {
+  if (!lhs_idx_list.empty()) {
     std::vector<int> dims;
     int element_width = 0;
     int array_size = 0;
@@ -5909,7 +5980,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
       return out;
     }
     size_t dim_count = dims.size();
-    size_t index_count = assign.lhs_indices.size();
+    size_t index_count = lhs_idx_list.size();
     bool has_bit_select = false;
     bool has_range = false;
     const Expr* bit_expr = nullptr;
@@ -5920,7 +5991,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
       has_range = true;
     } else if (index_count == dim_count + 1) {
       has_bit_select = true;
-      bit_expr = assign.lhs_indices.back().get();
+      bit_expr = lhs_idx_list.back();
       index_count = dim_count;
     } else if (index_count != dim_count) {
       return out;
@@ -5928,7 +5999,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
     std::string linear;
     std::string guard;
     for (size_t i = 0; i < dim_count; ++i) {
-      const Expr* idx_expr = assign.lhs_indices[i].get();
+      const Expr* idx_expr = lhs_idx_list[i];
       if (!idx_expr) {
         return out;
       }
@@ -5944,11 +6015,9 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
           "(" + idx_u + " < " + std::to_string(dims[i]) + "u)";
       guard = guard.empty() ? cond : "(" + guard + " && " + cond + ")";
     }
-    std::string target =
-        use_next ? MslNameNext(assign.lhs) : MslName(assign.lhs);
     std::string base =
         "(gid * " + std::to_string(array_size) + "u) + " + linear;
-    out.expr = target + "[" + base + "]";
+    out.expr = NbaShadowElem2(assign.lhs, linear, base, use_next, nba_bitmap);
     out.base_width = element_width;
     out.ok = true;
     if (has_bit_select) {
@@ -6017,9 +6086,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
       std::string idx = "uint(" + index + ")";
       std::string base =
           "((gid * " + std::to_string(array_size) + "u) + " + idx + ")";
-      std::string target =
-          use_next ? MslNameNext(assign.lhs) : MslName(assign.lhs);
-      out.expr = target + "[" + base + "]";
+      out.expr = NbaShadowElem2(assign.lhs, idx, base, use_next, nba_bitmap);
       out.base_width = element_width;
       out.width = 1;
       out.ok = true;
@@ -6102,9 +6169,7 @@ LvalueInfo BuildLvalue(const SequentialAssign& assign, const Module& module,
     std::string idx = "uint(" + index + ")";
     std::string base =
         "((gid * " + std::to_string(array_size) + "u) + " + idx + ")";
-    std::string target =
-        use_next ? MslNameNext(assign.lhs) : MslName(assign.lhs);
-    out.expr = target + "[" + base + "]";
+    out.expr = NbaShadowElem2(assign.lhs, idx, base, use_next, nba_bitmap);
     out.guard = "(" + idx + " < " + std::to_string(array_size) + "u)";
     out.width = element_width;
     out.ok = true;
@@ -8603,6 +8668,9 @@ bool BuildSchedulerVmServiceTables(
     arg.width = static_cast<uint32_t>(width);
     arg.payload = expr_offset;
     arg.flags = kSchedulerVmServiceArgFlagExpr;
+    if (!expr_is_real && ExprSigned(expr, module)) {
+      arg.flags |= kSchedulerVmServiceArgFlagSigned;
+    }
     args->push_back(arg);
     return true;
   };
@@ -10293,6 +10361,9 @@ bool EmitSchedulerVmStatements(const Statement& stmt,
         return false;
       }
       const auto& children = it->second;
+      if (children.empty()) {
+        return true;  // fork with no branches: nothing to run or join
+      }
       emitter->Emit(SchedulerVmOp::kFork,
                     PackSchedulerVmForkArg(
                         static_cast<uint32_t>(children.size()),
@@ -10335,6 +10406,13 @@ bool EmitSchedulerVmStatements(const Statement& stmt,
         return false;
       }
       emitter->Emit(SchedulerVmOp::kServiceCall, it->second);
+      if (SystemTaskBlocksForHost(stmt.task_name)) {
+        // The host performs these between dispatches. Block until it has:
+        // later statements must see loaded memory, and the VCD must start
+        // exactly here (the run loop only uses the small VCD step budget
+        // while a dump is active).
+        emitter->Emit(SchedulerVmOp::kWaitService);
+      }
       return true;
     }
     default:
@@ -11363,6 +11441,16 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
         return false;
       }
     } else {
+      // Discard partially emitted bytecode (and its cross-proc patches) so
+      // kCallGroup is the first op; VmLayoutNeedsCallGroup relies on that.
+      emitter.words.clear();
+      emitter.patches.clear();
+      cross_patches.erase(
+          std::remove_if(cross_patches.begin(), cross_patches.end(),
+                         [&](const SchedulerVmCrossProcPatch& p) {
+                           return p.proc_id == proc.pid;
+                         }),
+          cross_patches.end());
       emitter.Emit(SchedulerVmOp::kCallGroup);
       emitter.Emit(SchedulerVmOp::kDone);
     }
@@ -12278,6 +12366,110 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
   }
   out->expr_table.words = expr_builder.words();
   out->expr_table.imm_words = expr_builder.imm_words();
+  // Processes that contain statements the VM cannot execute (entries flagged
+  // FALLBACK, or a #delay that is not a compile-time constant) must run
+  // through the CallGroup fallback as a whole; dispatching them to the VM
+  // aborts the simulation.
+  {
+    std::unordered_set<const Statement*> unsupported;
+    for (size_t i = 0; i < out->assign_entries.size() &&
+                       i < tables.assign_stmts.size();
+         ++i) {
+      if ((out->assign_entries[i].flags & kSchedulerVmAssignFlagFallback) != 0u &&
+          tables.assign_stmts[i]) {
+        unsupported.insert(tables.assign_stmts[i]);
+      }
+    }
+    for (const auto& kv : delay_assign_ids) {
+      if (kv.second < out->delay_assign_entries.size() &&
+          (out->delay_assign_entries[kv.second].flags &
+           kSchedulerVmDelayAssignFlagFallback) != 0u) {
+        unsupported.insert(kv.first);
+      }
+    }
+    for (size_t i = 0; i < out->service_ret_entries.size() &&
+                       i < tables.service_assign_stmts.size();
+         ++i) {
+      if ((out->service_ret_entries[i].flags &
+           kSchedulerVmServiceRetAssignFlagFallback) != 0u &&
+          tables.service_assign_stmts[i]) {
+        unsupported.insert(tables.service_assign_stmts[i]);
+      }
+    }
+    const std::unordered_map<std::string, int64_t> no_params;
+    auto delay_is_const = [&](const Expr& expr) {
+      FourStateValue v;
+      return EvalConstExpr4State(expr, no_params, &v, nullptr) &&
+             !v.HasXorZ() && v.width > 0 && v.width <= 64;
+    };
+    std::function<bool(const std::vector<Statement>&)> list_needs;
+    std::function<bool(const Statement&)> stmt_needs =
+        [&](const Statement& stmt) -> bool {
+      if (unsupported.count(&stmt) > 0u) {
+        return true;
+      }
+      switch (stmt.kind) {
+        case StatementKind::kIf:
+          return list_needs(stmt.then_branch) || list_needs(stmt.else_branch);
+        case StatementKind::kBlock:
+          return list_needs(stmt.block);
+        case StatementKind::kFor:
+          return list_needs(stmt.for_body);
+        case StatementKind::kWhile:
+          return list_needs(stmt.while_body);
+        case StatementKind::kRepeat:
+          return list_needs(stmt.repeat_body);
+        case StatementKind::kDelay:
+          if (stmt.delay && !delay_is_const(*stmt.delay)) {
+            return true;
+          }
+          return list_needs(stmt.delay_body);
+        case StatementKind::kEventControl:
+          return list_needs(stmt.event_body);
+        case StatementKind::kWait:
+          return list_needs(stmt.wait_body);
+        case StatementKind::kForever:
+          return list_needs(stmt.forever_body);
+        case StatementKind::kCase:
+          for (const auto& item : stmt.case_items) {
+            if (list_needs(item.body)) {
+              return true;
+            }
+          }
+          return list_needs(stmt.default_branch);
+        case StatementKind::kFork:
+          return false;  // branches are separate (child) processes
+        default:
+          return false;
+      }
+    };
+    list_needs = [&](const std::vector<Statement>& list) -> bool {
+      for (const auto& inner : list) {
+        if (stmt_needs(inner)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const auto& proc : procs) {
+      const bool needs = proc.body ? list_needs(*proc.body)
+                                   : (proc.single && stmt_needs(*proc.single));
+      if (!needs || proc.pid >= out->proc_offsets.size()) {
+        continue;
+      }
+      const uint32_t offset = out->proc_offsets[proc.pid];
+      if (static_cast<size_t>(offset) + out->words_per_proc >
+              out->bytecode.size() ||
+          out->words_per_proc < 2u) {
+        continue;
+      }
+      std::fill(out->bytecode.begin() + offset,
+                out->bytecode.begin() + offset + out->words_per_proc, 0u);
+      out->bytecode[offset] = MakeSchedulerVmInstr(SchedulerVmOp::kCallGroup, 0u);
+      out->bytecode[offset + 1u] = MakeSchedulerVmInstr(SchedulerVmOp::kDone, 0u);
+      out->proc_lengths[proc.pid] = 2u;
+    }
+  }
   return true;
 }
 
@@ -15229,11 +15421,44 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       return out;
     };
 
+    // Arrays whose NBA shadows are dirty-tracked (name -> elements per
+    // instance). Filled only when scheduler emission starts, so the tick
+    // kernel keeps its whole-array _next copy. See gpga_nba_touch4.
+    std::unordered_map<std::string, int> sched_nba_bitmap_arrays;
+    auto nba_bitmap_words = [](int n) -> int { return (n + 31) / 32; };
+    // Lvalue for a state-machine (*_next) NBA shadow element: marks the
+    // element in the [W, 2W) bitmap half and returns a device reference.
+    auto nba_touch4_expr = [&](const std::string& name, const std::string& idx,
+                               bool want_xz) -> std::string {
+      const int n = sched_nba_bitmap_arrays.at(name);
+      const std::string n_s = std::to_string(n) + "u";
+      const std::string bm = "(((device uint*)(nbb_" + val_name(name) +
+                             " + (gid * " + n_s + "))) + " +
+                             std::to_string(nba_bitmap_words(n)) + "u)";
+      const std::string sv = MslValNextName(name);
+      const std::string sx = MslXzNextName(name);
+      const std::string cv = val_name(name);
+      const std::string cx = xz_name(name);
+      return "gpga_nba_touch4(" + (want_xz ? sx : sv) + ", " +
+             (want_xz ? cx : cv) + ", " + (want_xz ? sv : sx) + ", " +
+             (want_xz ? cv : cx) + ", " + bm + ", gid * " + n_s + ", " +
+             idx + ", " + n_s + ")";
+    };
     auto build_lvalue4 = [&](const SequentialAssign& assign,
                              const std::unordered_set<std::string>& locals,
                              const std::unordered_set<std::string>& regs,
                              bool use_next, int indent) -> Lvalue4 {
       Lvalue4 out;
+      // A single-index array element with a part-select (m[i][7:0]) goes
+      // through the multi-index path, which can range-select an element.
+      std::vector<const Expr*> lhs_idx_list;
+      for (const auto& idx_ptr : assign.lhs_indices) {
+        lhs_idx_list.push_back(idx_ptr.get());
+      }
+      if (lhs_idx_list.empty() && assign.lhs_index && assign.lhs_has_range &&
+          IsArrayNet(module, assign.lhs, nullptr, nullptr)) {
+        lhs_idx_list.push_back(assign.lhs_index.get());
+      }
       if (SignalIsReal(module, assign.lhs)) {
         if (assign.lhs_has_range) {
           return out;
@@ -15243,7 +15468,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           return out;
         }
       }
-      if (!assign.lhs_indices.empty()) {
+      if (!lhs_idx_list.empty()) {
         std::vector<int> dims;
         int element_width = 0;
         int array_size = 0;
@@ -15255,7 +15480,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           return out;
         }
         size_t dim_count = dims.size();
-        size_t index_count = assign.lhs_indices.size();
+        size_t index_count = lhs_idx_list.size();
         bool has_bit_select = false;
         bool has_range = false;
         const Expr* bit_expr = nullptr;
@@ -15266,7 +15491,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           has_range = true;
         } else if (index_count == dim_count + 1) {
           has_bit_select = true;
-          bit_expr = assign.lhs_indices.back().get();
+          bit_expr = lhs_idx_list.back();
           index_count = dim_count;
         } else if (index_count != dim_count) {
           return out;
@@ -15276,7 +15501,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         bool all_const = true;
         uint64_t linear_const = 0;
         for (size_t i = 0; i < dim_count; ++i) {
-          const Expr* idx_expr = assign.lhs_indices[i].get();
+          const Expr* idx_expr = lhs_idx_list[i];
           if (!idx_expr) {
             return out;
           }
@@ -15316,7 +15541,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
         std::string base = "(gid * " + std::to_string(array_size) + "u) + " +
                            linear;
-        if (use_next) {
+        if (use_next && sched_nba_bitmap_arrays.count(assign.lhs) > 0u) {
+          out.val = nba_touch4_expr(assign.lhs, linear, false);
+          out.xz = nba_touch4_expr(assign.lhs, linear, true);
+        } else if (use_next) {
           out.val = MslValNextName(assign.lhs) + "[" + base + "]";
           out.xz = MslXzNextName(assign.lhs) + "[" + base + "]";
         } else {
@@ -15531,7 +15759,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
         std::string base = "(gid * " + std::to_string(array_size) + "u) + " +
                            to_uint(idx.val, idx.width);
-        if (use_next) {
+        if (use_next && sched_nba_bitmap_arrays.count(assign.lhs) > 0u) {
+          out.val = nba_touch4_expr(assign.lhs, to_uint(idx.val, idx.width), false);
+          out.xz = nba_touch4_expr(assign.lhs, to_uint(idx.val, idx.width), true);
+        } else if (use_next) {
           out.val = MslValNextName(assign.lhs) + "[" + base + "]";
           out.xz = MslXzNextName(assign.lhs) + "[" + base + "]";
         } else {
@@ -15652,6 +15883,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     std::vector<PackedSignal> packed_signals;
     std::vector<PackedSignal> packed_nb_signals;
     std::unordered_set<std::string> nb_packed_names;
+    std::unordered_set<std::string> nb_array_packed_names;
     bool needs_force_shadow = false;
     packed_signals.reserve(module.ports.size() * 2 +
                            reg_names.size() * 2 +
@@ -15733,7 +15965,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       }
     };
     auto emit_packed_nb_setup = [&](const std::string& count_expr) {
-      if (!pack_nb || packed_nb_signals.empty()) {
+      if (!pack_nb ||
+          (packed_nb_signals.empty() && nb_array_packed_names.empty())) {
         return;
       }
       out << "  uint __gpga_nb_count = " << count_expr << ";\n";
@@ -15741,10 +15974,14 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       for (const auto& sig : packed_signals) {
         int array_size = std::max(1, sig.array_size);
         out << "  __gpga_nb_offset = (__gpga_nb_offset + 7ul) & ~7ul;\n";
-        if (nb_packed_names.count(sig.name) > 0u) {
+        if (nb_packed_names.count(sig.name) > 0u ||
+            nb_array_packed_names.count(sig.name) > 0u) {
           out << "  device " << sig.type << "* nb_" << sig.name
               << " = (device " << sig.type
               << "*)(nb_state + __gpga_nb_offset);\n";
+          out << "  device " << sig.type << "* nbb_" << sig.name
+              << " = (device " << sig.type
+              << "*)(nbb_state + __gpga_nb_offset);\n";
         }
         out << "  __gpga_nb_offset += (ulong)__gpga_nb_count * " << array_size
             << "u * (ulong)sizeof(" << sig.type << ");\n";
@@ -20075,6 +20312,38 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
         std::sort(nb_array_nets.begin(), nb_array_nets.end(),
                   [](const Net* a, const Net* b) { return a->name < b->name; });
+        nb_array_packed_names.clear();
+        for (const auto* net : nb_array_nets) {
+          {
+            const std::string __nb_name = val_name(net->name);
+            for (const auto& sig : packed_signals) {
+              if (sig.name == __nb_name) {
+                nb_array_packed_names.insert(__nb_name);
+                break;
+              }
+            }
+          }
+          {
+            const std::string __nb_name = xz_name(net->name);
+            for (const auto& sig : packed_signals) {
+              if (sig.name == __nb_name) {
+                nb_array_packed_names.insert(__nb_name);
+                break;
+              }
+            }
+          }
+        }
+
+        // Dirty-tracked array NBA shadows need the nb_/nbb_ region (both
+        // planes) and room for two bitmaps (N >= 2).
+        sched_nba_bitmap_arrays.clear();
+        for (const auto* net : nb_array_nets) {
+          if (net->array_size >= 2 &&
+              nb_array_packed_names.count(val_name(net->name)) > 0u &&
+              nb_array_packed_names.count(xz_name(net->name)) > 0u) {
+            sched_nba_bitmap_arrays[net->name] = net->array_size;
+          }
+        }
 
         const bool has_delayed_assigns = !delay_assigns.empty();
         const bool has_delayed_nba = delayed_nba_count > 0;
@@ -20270,6 +20539,38 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                     [](const Net* a, const Net* b) {
                       return a->name < b->name;
                     });
+          nb_array_packed_names.clear();
+          for (const auto* net : nb_array_nets) {
+            {
+              const std::string __nb_name = val_name(net->name);
+              for (const auto& sig : packed_signals) {
+                if (sig.name == __nb_name) {
+                  nb_array_packed_names.insert(__nb_name);
+                  break;
+                }
+              }
+            }
+            {
+              const std::string __nb_name = xz_name(net->name);
+              for (const auto& sig : packed_signals) {
+                if (sig.name == __nb_name) {
+                  nb_array_packed_names.insert(__nb_name);
+                  break;
+                }
+              }
+            }
+          }
+
+          // Dirty-tracked array NBA shadows need the nb_/nbb_ region (both
+          // planes) and room for two bitmaps (N >= 2).
+          sched_nba_bitmap_arrays.clear();
+          for (const auto* net : nb_array_nets) {
+            if (net->array_size >= 2 &&
+                nb_array_packed_names.count(val_name(net->name)) > 0u &&
+                nb_array_packed_names.count(xz_name(net->name)) > 0u) {
+              sched_nba_bitmap_arrays[net->name] = net->array_size;
+            }
+          }
         }
 
         out << "\n";
@@ -21001,8 +21302,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               emit_buffer_param("device " + type + "* " + xz_name(net->name));
             }
           }
-          if (pack_nb && !packed_nb_signals.empty()) {
+          if (pack_nb &&
+              (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
             emit_buffer_param("device uchar* nb_state");
+            emit_buffer_param("device uchar* nbb_state");
           }
           if (!pack_nb) {
             for (const auto& target : nb_targets_sorted) {
@@ -21335,7 +21638,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         emit_sched_param_names();
         out << ", pid, idx, steps_ptr, did_work_ptr, finished_ptr, stopped_ptr,"
                " __gpga_time_ptr);\n";
-        out << "  sched_pc[idx] = sched_vm_ip[idx];\n";
+        if (vm_needs_call_group) {
+          // A CallGroup process keeps its state-machine pc in sched_pc; only
+          // mirror the VM ip for processes the VM executes itself.
+          out << "  {\n";
+          out << "    uint __gpga_vm_idx = (gid * GPGA_SCHED_PROC_COUNT) + pid;\n";
+          out << "    uint __gpga_bc_len = sched_vm_proc_bytecode_length[__gpga_vm_idx];\n";
+          out << "    uint __gpga_ip = sched_vm_ip[__gpga_vm_idx];\n";
+          out << "    bool __gpga_in_call_group = (__gpga_bc_len == 0u) ||\n";
+          out << "        (__gpga_ip < __gpga_bc_len &&\n";
+          out << "         (sched_vm_bytecode[sched_vm_proc_bytecode_offset[__gpga_vm_idx] + __gpga_ip] &\n";
+          out << "          GPGA_SCHED_VM_OP_MASK) == GPGA_SCHED_VM_OP_CALL_GROUP);\n";
+          out << "    if (!__gpga_in_call_group) {\n";
+          out << "      sched_pc[idx] = sched_vm_ip[idx];\n";
+          out << "    }\n";
+          out << "  }\n";
+        } else {
+          out << "  sched_pc[idx] = sched_vm_ip[idx];\n";
+        }
       } else {
         out << "  uint __gpga_group = pid / GPGA_SCHED_PROC_GROUP_SIZE;\n";
         out << "  switch (__gpga_group) {\n";
@@ -21725,6 +22045,19 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
         out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
         out << "    sched_error[gid] = 0u;\n";
+        for (const auto& __bm_entry : sched_nba_bitmap_arrays) {
+          const std::string n_s = std::to_string(__bm_entry.second) + "u";
+          out << "    {\n";
+          out << "      device uint* __gpga_bm = (device uint*)(nbb_"
+              << val_name(__bm_entry.first) << " + (gid * " << n_s << "));\n";
+          out << "      #pragma clang loop unroll(disable)\n";
+          out << "      for (uint __gpga_w = 0u; __gpga_w < "
+              << 2 * nba_bitmap_words(__bm_entry.second)
+              << "u; ++__gpga_w) {\n";
+          out << "        __gpga_bm[__gpga_w] = 0u;\n";
+          out << "      }\n";
+          out << "    }\n";
+        }
         if (needs_reg_init) {
           for (const auto& net : module.nets) {
             if (net.type != NetType::kReg) {
@@ -21970,7 +22303,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               std::string guard =
                   "(" + idx_xz_expr + " == 0u && " + idx_val_expr + " < " +
                   std::to_string(info.array_size) + "u)";
-              if (use_nb) {
+              if (use_nb && sched_nba_bitmap_arrays.count(info.lhs) > 0u) {
+                const std::string __i = "uint(" + idx_val_expr + ")";
+                target_val = nba_touch4_expr(info.lhs, __i, false);
+                target_xz = nba_touch4_expr(info.lhs, __i, true);
+              } else if (use_nb) {
                 target_val = MslValNextName(info.lhs) + "[" + base + "]";
                 target_xz = MslXzNextName(info.lhs) + "[" + base + "]";
               } else {
@@ -22839,26 +23176,45 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "      if ((sched_flags[gid] & GPGA_SCHED_FLAG_ACTIVE_INIT) != 0u) {\n";
         out << "        sched_flags[gid] &= ~GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
         if (!nb_targets_sorted.empty()) {
-          out << "        // Initialize NBA buffers for this delta.\n";
+          out << "        // Initialize NBA shadows and base copies for this delta.\n";
           for (const auto& target : nb_targets_sorted) {
             out << "        nb_" << val_name(target) << "[gid] = "
                 << val_name(target) << "[gid];\n";
             out << "        nb_" << xz_name(target) << "[gid] = "
                 << xz_name(target) << "[gid];\n";
+            out << "        nbb_" << val_name(target) << "[gid] = "
+                << val_name(target) << "[gid];\n";
+            out << "        nbb_" << xz_name(target) << "[gid] = "
+                << xz_name(target) << "[gid];\n";
           }
         }
         if (!nb_array_nets.empty()) {
-          out << "        // Initialize array NBA buffers.\n";
+          out << "        // Initialize array NBA shadows and base copies\n";
+          out << "        // (dirty-tracked arrays initialize elements on first touch).\n";
           for (const auto* net : nb_array_nets) {
+            if (sched_nba_bitmap_arrays.count(net->name) > 0u) {
+              continue;
+            }
+            const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
+            const bool __has_region =
+                nb_array_packed_names.count(val_name(net->name)) > 0u;
             out << "        #pragma clang loop unroll(disable)\n";
             out << "        for (uint i = 0u; i < " << net->array_size
                 << "u; ++i) {\n";
-            out << "          " << MslValNextName(net->name) << "[(gid * "
-                << net->array_size << "u) + i] = " << val_name(net->name)
-                << "[(gid * " << net->array_size << "u) + i];\n";
-            out << "          " << MslXzNextName(net->name) << "[(gid * "
-                << net->array_size << "u) + i] = " << xz_name(net->name)
-                << "[(gid * " << net->array_size << "u) + i];\n";
+            out << "          " << MslValNextName(net->name) << "[" << __e << "] = "
+                << val_name(net->name) << "[" << __e << "];\n";
+            out << "          " << MslXzNextName(net->name) << "[" << __e << "] = "
+                << xz_name(net->name) << "[" << __e << "];\n";
+            if (__has_region) {
+              out << "          nb_" << val_name(net->name) << "[" << __e << "] = "
+                  << val_name(net->name) << "[" << __e << "];\n";
+              out << "          nb_" << xz_name(net->name) << "[" << __e << "] = "
+                  << xz_name(net->name) << "[" << __e << "];\n";
+              out << "          nbb_" << val_name(net->name) << "[" << __e << "] = "
+                  << val_name(net->name) << "[" << __e << "];\n";
+              out << "          nbb_" << xz_name(net->name) << "[" << __e << "] = "
+                  << xz_name(net->name) << "[" << __e << "];\n";
+            }
             out << "        }\n";
           }
         }
@@ -22939,19 +23295,29 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                                        indent, cache);
           rhs = maybe_hoist_full(rhs, indent, false, true);
           if (assign.nonblocking) {
-            if (assign.lhs_index) {
+            if (assign.lhs_index ||
+                (!assign.lhs_indices.empty() &&
+                 IsArrayNet(module, assign.lhs, nullptr, nullptr))) {
               Lvalue4 next =
                   build_lvalue4(assign, locals_override, sched_regs, true,
                                 indent);
               if (next.ok) {
+                int body_indent = indent;
                 if (!next.guard.empty()) {
                   out << pad << "if " << next.guard << " {\n";
-                  out << pad << "  " << next.val << " = " << rhs.val << ";\n";
-                  out << pad << "  " << next.xz << " = " << rhs.xz << ";\n";
-                  out << pad << "}\n";
+                  body_indent += 2;
+                }
+                std::string body_pad(body_indent, ' ');
+                if (next.is_bit_select) {
+                  emit_bit_select4(next, rhs, next.val, next.xz, body_indent);
+                } else if (next.is_range) {
+                  emit_range_select4(next, rhs, next.val, next.xz, body_indent);
                 } else {
-                  out << pad << next.val << " = " << rhs.val << ";\n";
-                  out << pad << next.xz << " = " << rhs.xz << ";\n";
+                  out << body_pad << next.val << " = " << rhs.val << ";\n";
+                  out << body_pad << next.xz << " = " << rhs.xz << ";\n";
+                }
+                if (!next.guard.empty()) {
+                  out << pad << "}\n";
                 }
               }
               return;
@@ -23187,6 +23553,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           std::string val;
           std::string xz;
           bool wide = false;
+          bool is_signed = false;
         };
 
         auto string_id_for = [&](const std::string& value,
@@ -23317,7 +23684,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                            : "GPGA_SERVICE_ARG_VALUE");
             std::string val = wide ? value.val : to_ulong(value.val, width);
             std::string xz = wide ? value.xz : to_ulong(value.xz, width);
-            args->push_back(ServiceArg{kind, width, val, xz, wide});
+            args->push_back(ServiceArg{kind, width, val, xz, wide,
+                                       !is_real && ExprSigned(*arg, module)});
           }
           return true;
         };
@@ -23495,7 +23863,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                            : "GPGA_SERVICE_ARG_VALUE");
             std::string val = wide ? value.val : to_ulong(value.val, width);
             std::string xz = wide ? value.xz : to_ulong(value.xz, width);
-            args->push_back(ServiceArg{kind, width, val, xz, wide});
+            args->push_back(ServiceArg{kind, width, val, xz, wide,
+                                       !is_real && ExprSigned(*arg, module)});
           }
           return true;
         };
@@ -23505,7 +23874,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           std::string pad(indent, ' ');
           for (size_t i = 0; i < args.size(); ++i) {
             out << pad << "    sched_service[__gpga_svc_offset].arg_kind[" << i
-                << "] = " << args[i].kind << ";\n";
+                << "] = " << args[i].kind
+                << (args[i].is_signed ? " | GPGA_SERVICE_ARG_FLAG_SIGNED" : "")
+                << ";\n";
             out << pad << "    sched_service[__gpga_svc_offset].arg_width[" << i
                 << "] = " << args[i].width << "u;\n";
             if (args[i].wide) {
@@ -24117,7 +24488,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           return true;
         }
         if (stmt.kind == StatementKind::kTaskCall) {
-          return !IsSystemTaskName(stmt.task_name);
+          return !IsSystemTaskName(stmt.task_name) ||
+                 SystemTaskBlocksForHost(stmt.task_name);
         }
         if (stmt.kind == StatementKind::kEventTrigger) {
           return false;
@@ -24697,6 +25069,16 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 ExprCache* cache, const auto& emit_inline_stmt_fn) -> void {
           if (IsSystemTaskName(stmt.task_name)) {
             emit_system_task(stmt, indent);
+            if (SystemTaskBlocksForHost(stmt.task_name) && resume_pc >= 0) {
+              std::string pad(indent, ' ');
+              out << pad << "if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
+              out << pad << "  // Performed by the host between dispatches: wait for it.\n";
+              out << pad << "  sched_wait_kind[idx] = GPGA_SCHED_WAIT_SERVICE;\n";
+              out << pad << "  sched_wait_time[idx] = 0ul;\n";
+              out << pad << "  sched_pc[idx] = " << resume_pc << "u;\n";
+              out << pad << "  sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
+              out << pad << "}\n";
+            }
             return;
           }
           const Task* task = FindTask(module, stmt.task_name);
@@ -25769,6 +26151,14 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 continue;
               }
               const ForkInfo& info = it->second;
+              if (info.children.empty()) {
+                // Fork with no branches: nothing to spawn or join.
+                out << "                  sched_pc[idx] = " << next_pc << "u;\n";
+                out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+                out << "                  break;\n";
+                out << "                }\n";
+                continue;
+              }
               for (int child : info.children) {
                 out << "                  {\n";
                 out << "                    uint cidx = gpga_sched_index(gid, "
@@ -26488,44 +26878,108 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "    }\n";
         out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_NBA) {\n";
         if (!nb_targets_sorted.empty()) {
-          out << "      // Commit scalar NBAs.\n";
+          out << "      // Commit scalar NBAs: only targets whose NBA shadow differs\n";
+          out << "      // from the delta-start base, so blocking writes survive.\n";
           for (const auto& target : nb_targets_sorted) {
+            const std::string __nb_v = "nb_" + val_name(target) + "[gid]";
+            const std::string __nb_x = "nb_" + xz_name(target) + "[gid]";
+            const std::string __changed = NbaElemChangedExpr(
+                {{__nb_v, "nbb_" + val_name(target) + "[gid]"},
+                 {__nb_x, "nbb_" + xz_name(target) + "[gid]"}},
+                SignalWidth(module, target));
             bool has_override =
                 force_target_index.count(target) > 0 ||
                 passign_target_index.count(target) > 0;
+            out << "      if " << __changed << " {\n";
             if (has_override) {
               std::string override_cond = override_active_expr(target);
-              out << "      if (" << override_cond << ") {\n";
-              out << "        " << shadow_val_name(target) << "[gid] = nb_"
-                  << val_name(target) << "[gid];\n";
-              out << "        " << shadow_xz_name(target) << "[gid] = nb_"
-                  << xz_name(target) << "[gid];\n";
-              out << "      } else {\n";
-              out << "        " << val_name(target) << "[gid] = nb_"
-                  << val_name(target) << "[gid];\n";
-              out << "        " << xz_name(target) << "[gid] = nb_"
-                  << xz_name(target) << "[gid];\n";
-              out << "      }\n";
+              out << "        if (" << override_cond << ") {\n";
+              out << "          " << shadow_val_name(target) << "[gid] = " << __nb_v << ";\n";
+              out << "          " << shadow_xz_name(target) << "[gid] = " << __nb_x << ";\n";
+              out << "        } else {\n";
+              out << "          " << val_name(target) << "[gid] = " << __nb_v << ";\n";
+              out << "          " << xz_name(target) << "[gid] = " << __nb_x << ";\n";
+              out << "        }\n";
             } else {
-              out << "      " << val_name(target) << "[gid] = nb_"
-                  << val_name(target) << "[gid];\n";
-              out << "      " << xz_name(target) << "[gid] = nb_"
-                  << xz_name(target) << "[gid];\n";
+              out << "        " << val_name(target) << "[gid] = " << __nb_v << ";\n";
+              out << "        " << xz_name(target) << "[gid] = " << __nb_x << ";\n";
             }
+            out << "      }\n";
           }
         }
         if (!nb_array_nets.empty()) {
-          out << "      // Commit array NBAs.\n";
+          out << "      // Commit array NBAs element-wise against the delta-start base:\n";
+          out << "      // VM writes land in nb_state, non-VM writes in *_next.\n";
           for (const auto* net : nb_array_nets) {
+            if (sched_nba_bitmap_arrays.count(net->name) > 0u) {
+              // Dirty-tracked: commit the elements an NBA touched this delta
+              // (VM shadow first, as before) and clear their bits.
+              const std::string n_s = std::to_string(net->array_size) + "u";
+              const std::string w_s =
+                  std::to_string(nba_bitmap_words(net->array_size)) + "u";
+              const std::string cv = val_name(net->name);
+              const std::string cx = xz_name(net->name);
+              out << "      {\n";
+              out << "        device uint* __gpga_bm = (device uint*)(nbb_" << cv
+                  << " + (gid * " << n_s << "));\n";
+              out << "        #pragma clang loop unroll(disable)\n";
+              out << "        for (uint __gpga_w = 0u; __gpga_w < " << w_s
+                  << "; ++__gpga_w) {\n";
+              out << "          uint __gpga_vm = __gpga_bm[__gpga_w];\n";
+              out << "          uint __gpga_sm = __gpga_bm[" << w_s
+                  << " + __gpga_w];\n";
+              out << "          uint __gpga_m = __gpga_vm | __gpga_sm;\n";
+              out << "          if (__gpga_m == 0u) {\n";
+              out << "            continue;\n";
+              out << "          }\n";
+              out << "          __gpga_bm[__gpga_w] = 0u;\n";
+              out << "          __gpga_bm[" << w_s << " + __gpga_w] = 0u;\n";
+              out << "          while (__gpga_m != 0u) {\n";
+              out << "            uint __gpga_bit = ctz(__gpga_m);\n";
+              out << "            __gpga_m &= (__gpga_m - 1u);\n";
+              out << "            uint __gpga_e = (gid * " << n_s
+                  << ") + (__gpga_w << 5u) + __gpga_bit;\n";
+              out << "            if (((__gpga_vm >> __gpga_bit) & 1u) != 0u) {\n";
+              out << "              " << cv << "[__gpga_e] = nb_" << cv
+                  << "[__gpga_e];\n";
+              out << "              " << cx << "[__gpga_e] = nb_" << cx
+                  << "[__gpga_e];\n";
+              out << "            } else {\n";
+              out << "              " << cv << "[__gpga_e] = "
+                  << MslValNextName(net->name) << "[__gpga_e];\n";
+              out << "              " << cx << "[__gpga_e] = "
+                  << MslXzNextName(net->name) << "[__gpga_e];\n";
+              out << "            }\n";
+              out << "          }\n";
+              out << "        }\n";
+              out << "      }\n";
+              continue;
+            }
+            const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
+            const std::string __cur_v = val_name(net->name) + "[" + __e + "]";
+            const std::string __cur_x = xz_name(net->name) + "[" + __e + "]";
+            const std::string __nx_v = MslValNextName(net->name) + "[" + __e + "]";
+            const std::string __nx_x = MslXzNextName(net->name) + "[" + __e + "]";
+            const bool __has_region =
+                nb_array_packed_names.count(val_name(net->name)) > 0u;
+            out << "      #pragma clang loop unroll(disable)\n";
             out << "      for (uint i = 0u; i < " << net->array_size << "u; ++i) {\n";
-            out << "        " << val_name(net->name) << "[(gid * "
-                << net->array_size << "u) + i] = "
-                << MslValNextName(net->name) << "[(gid * "
-                << net->array_size << "u) + i];\n";
-            out << "        " << xz_name(net->name) << "[(gid * "
-                << net->array_size << "u) + i] = "
-                << MslXzNextName(net->name) << "[(gid * "
-                << net->array_size << "u) + i];\n";
+            if (__has_region) {
+              const std::string __b_v = "nbb_" + val_name(net->name) + "[" + __e + "]";
+              const std::string __b_x = "nbb_" + xz_name(net->name) + "[" + __e + "]";
+              const std::string __vm_v = "nb_" + val_name(net->name) + "[" + __e + "]";
+              const std::string __vm_x = "nb_" + xz_name(net->name) + "[" + __e + "]";
+              out << "        if " << NbaElemChangedExpr({{__vm_v, __b_v}, {__vm_x, __b_x}}, net->width) << " {\n";
+              out << "          " << __cur_v << " = " << __vm_v << ";\n";
+              out << "          " << __cur_x << " = " << __vm_x << ";\n";
+              out << "        } else if " << NbaElemChangedExpr({{__nx_v, __b_v}, {__nx_x, __b_x}}, net->width) << " {\n";
+              out << "          " << __cur_v << " = " << __nx_v << ";\n";
+              out << "          " << __cur_x << " = " << __nx_x << ";\n";
+              out << "        }\n";
+            } else {
+              out << "        " << __cur_v << " = " << __nx_v << ";\n";
+              out << "        " << __cur_x << " = " << __nx_x << ";\n";
+            }
             out << "      }\n";
           }
         }
@@ -26746,6 +27200,22 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "          steps = 0u;\n";
         out << "        }\n";
         out << "        continue;\n";
+        out << "      }\n";
+        out << "      // A process blocked on a host service ($readmemh, $fopen, ...)\n";
+        out << "      // completes at the current time: yield before advancing time.\n";
+        out << "      {\n";
+        out << "        bool __gpga_svc_wait = false;\n";
+        out << "        #pragma clang loop unroll(disable)\n";
+        out << "        for (uint pid = 0u; pid < GPGA_SCHED_PROC_COUNT; ++pid) {\n";
+        out << "          if (sched_wait_kind[gpga_sched_index(gid, pid)] ==\n";
+        out << "              GPGA_SCHED_WAIT_SERVICE) {\n";
+        out << "            __gpga_svc_wait = true;\n";
+        out << "            break;\n";
+        out << "          }\n";
+        out << "        }\n";
+        out << "        if (__gpga_svc_wait) {\n";
+        out << "          break;\n";
+        out << "        }\n";
         out << "      }\n";
         out << "      // Advance time to next wakeup.\n";
         out << "      bool have_time = false;\n";
@@ -30431,7 +30901,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           emit_sched_param_decls(2);
           out << ",\n  uint pid,\n  uint delay_id,\n  ulong val,\n  ulong xz,\n"
                  "  uint idx_val,\n  uint idx_xz,\n  bool use_nb) {\n";
-          out << "  if (delay_id >= GPGA_SCHED_VM_DELAY_COUNT) {\n";
+          out << "  if (delay_id >= GPGA_SCHED_DELAY_COUNT) {\n";
           out << "    return false;\n";
           out << "  }\n";
           out << "  const GpgaSchedVmDelayAssignEntry __gpga_entry =\n";
@@ -30446,7 +30916,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "      sched_vm_signal_entry[__gpga_entry.signal_id];\n";
           out << "  bool __gpga_is_real =\n";
           out << "      ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u);\n";
-          if (pack_nb && !packed_nb_signals.empty()) {
+          if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
             out << "  device uchar* __gpga_state = use_nb ? nb_state : gpga_state;\n";
           } else {
             out << "  (void)use_nb;\n";
@@ -30477,6 +30947,27 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        __gpga_elem * __gpga_stride;\n";
           out << "    __gpga_xz_addr = (ulong)__gpga_sig.xz_offset +\n";
           out << "        __gpga_elem * __gpga_stride;\n";
+          if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
+            // Dirty-tracked array NBA shadow ([0, W) bitmap half; see
+            // gpga_nba_touch4): first touch copies the current element.
+            out << "    if (use_nb && __gpga_entry.array_size >= 2u) {\n";
+            out << "      device uint* __gpga_bm = (device uint*)(nbb_state +\n";
+            out << "          (ulong)__gpga_sig.val_offset + __gpga_base * __gpga_stride);\n";
+            out << "      uint __gpga_bw = idx_val >> 5u;\n";
+            out << "      uint __gpga_bb = 1u << (idx_val & 31u);\n";
+            out << "      if ((__gpga_bm[__gpga_bw] & __gpga_bb) == 0u) {\n";
+            out << "        __gpga_bm[__gpga_bw] |= __gpga_bb;\n";
+            out << "        uint __gpga_cw = (uint)(__gpga_stride >> 2ul);\n";
+            out << "        #pragma clang loop unroll(disable)\n";
+            out << "        for (uint __gpga_k = 0u; __gpga_k < __gpga_cw; ++__gpga_k) {\n";
+            out << "          ((device uint*)(nb_state + __gpga_val_addr))[__gpga_k] =\n";
+            out << "              ((device uint*)(gpga_state + __gpga_val_addr))[__gpga_k];\n";
+            out << "          ((device uint*)(nb_state + __gpga_xz_addr))[__gpga_k] =\n";
+            out << "              ((device uint*)(gpga_state + __gpga_xz_addr))[__gpga_k];\n";
+            out << "        }\n";
+            out << "      }\n";
+            out << "    }\n";
+          }
           out << "  } else if (__gpga_sig.array_size != 1u) {\n";
           out << "    return false;\n";
           out << "  }\n";
@@ -30492,31 +30983,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        __gpga_state, __gpga_val_addr, __gpga_storage_width, __gpga_real_val);\n";
           out << "    gpga_sched_vm_store_word(\n";
           out << "        __gpga_state, __gpga_xz_addr, __gpga_storage_width, __gpga_real_xz);\n";
-          out << "    return true;\n";
-          out << "  }\n";
-          out << "  if ((__gpga_entry.flags & GPGA_SCHED_VM_ASSIGN_FLAG_WIDE_CONST) != 0u) {\n";
-          out << "    if ((__gpga_entry.flags & (GPGA_SCHED_VM_ASSIGN_FLAG_IS_ARRAY |\n";
-          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_BIT_SELECT |\n";
-          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_RANGE |\n";
-          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_INDEXED_RANGE)) != 0u) {\n";
-          out << "      return false;\n";
-          out << "    }\n";
-          out << "    if (__gpga_storage_width <= 64u) {\n";
-          out << "      return false;\n";
-          out << "    }\n";
-          out << "    if (__gpga_entry.base_width != __gpga_storage_width) {\n";
-          out << "      return false;\n";
-          out << "    }\n";
-          out << "    uint __gpga_imm = __gpga_entry.rhs_expr;\n";
-          out << "    #pragma clang loop unroll(disable)\n";
-          out << "    for (uint __gpga_w = 0u; __gpga_w < __gpga_storage_words; ++__gpga_w) {\n";
-          out << "      uint __gpga_off = __gpga_imm + (__gpga_w * 2u);\n";
-          out << "      ulong __gpga_word =\n";
-          out << "          (ulong)(sched_vm_expr_imm[__gpga_off]) |\n";
-          out << "          ((ulong)(sched_vm_expr_imm[__gpga_off + 1u]) << 32u);\n";
-          out << "      ((device ulong*)(__gpga_state + __gpga_val_addr))[__gpga_w] = __gpga_word;\n";
-          out << "      ((device ulong*)(__gpga_state + __gpga_xz_addr))[__gpga_w] = 0ul;\n";
-          out << "    }\n";
           out << "    return true;\n";
           out << "  }\n";
           out << "  if (__gpga_storage_width > 64u) {\n";
@@ -30589,7 +31055,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "      sched_vm_signal_entry[__gpga_entry.signal_id];\n";
           out << "  bool __gpga_is_real =\n";
           out << "      ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u);\n";
-          if (pack_nb && !packed_nb_signals.empty()) {
+          if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
             out << "  device uchar* __gpga_state = use_nb ? nb_state : gpga_state;\n";
           } else {
             out << "  (void)use_nb;\n";
@@ -30656,6 +31122,27 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        __gpga_elem * __gpga_stride;\n";
           out << "    __gpga_xz_addr = (ulong)__gpga_sig.xz_offset +\n";
           out << "        __gpga_elem * __gpga_stride;\n";
+          if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
+            // Dirty-tracked array NBA shadow ([0, W) bitmap half; see
+            // gpga_nba_touch4): first touch copies the current element.
+            out << "    if (use_nb && __gpga_entry.array_size >= 2u) {\n";
+            out << "      device uint* __gpga_bm = (device uint*)(nbb_state +\n";
+            out << "          (ulong)__gpga_sig.val_offset + __gpga_base * __gpga_stride);\n";
+            out << "      uint __gpga_bw = idx_val >> 5u;\n";
+            out << "      uint __gpga_bb = 1u << (idx_val & 31u);\n";
+            out << "      if ((__gpga_bm[__gpga_bw] & __gpga_bb) == 0u) {\n";
+            out << "        __gpga_bm[__gpga_bw] |= __gpga_bb;\n";
+            out << "        uint __gpga_cw = (uint)(__gpga_stride >> 2ul);\n";
+            out << "        #pragma clang loop unroll(disable)\n";
+            out << "        for (uint __gpga_k = 0u; __gpga_k < __gpga_cw; ++__gpga_k) {\n";
+            out << "          ((device uint*)(nb_state + __gpga_val_addr))[__gpga_k] =\n";
+            out << "              ((device uint*)(gpga_state + __gpga_val_addr))[__gpga_k];\n";
+            out << "          ((device uint*)(nb_state + __gpga_xz_addr))[__gpga_k] =\n";
+            out << "              ((device uint*)(gpga_state + __gpga_xz_addr))[__gpga_k];\n";
+            out << "        }\n";
+            out << "      }\n";
+            out << "    }\n";
+          }
           out << "  } else if (__gpga_sig.array_size != 1u) {\n";
           out << "    return false;\n";
           out << "  }\n";
@@ -31738,6 +32225,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "  ulong __gpga_arg_xz[__gpga_arg_capacity];\n";
           out << "  uint __gpga_arg_width[__gpga_arg_capacity];\n";
           out << "  uint __gpga_arg_kind[__gpga_arg_capacity];\n";
+          out << "  uint __gpga_arg_sflag[__gpga_arg_capacity];\n";
           if (service_wide_words > 0u) {
             out << "  ulong __gpga_arg_wide_val[__gpga_arg_capacity * "
                    "GPGA_SCHED_SERVICE_WIDE_WORDS];\n";
@@ -31947,6 +32435,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "    __gpga_arg_xz[__gpga_i] = __gpga_xz;\n";
           out << "    __gpga_arg_width[__gpga_i] = __gpga_width;\n";
           out << "    __gpga_arg_kind[__gpga_i] = __gpga_service_kind;\n";
+          out << "    __gpga_arg_sflag[__gpga_i] = ((__gpga_arg.flags & GPGA_SCHED_VM_SERVICE_ARG_FLAG_SIGNED) != 0u) ? GPGA_SERVICE_ARG_FLAG_SIGNED : 0u;\n";
           out << "  }\n";
           out << "  if (!__gpga_ok) {\n";
           out << "    sched_error[gid] = 1u;\n";
@@ -31969,8 +32458,15 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "      &__gpga_svc_tail[gid], 1u, memory_order_relaxed);\n";
           out << "  uint __gpga_svc_used = __gpga_svc_index - __gpga_svc_head;\n";
           out << "  if (__gpga_svc_used >= sched.service_capacity) {\n";
-          out << "    sched_error[gid] = 1u;\n";
-          out << "    sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
+          out << "    // Ring full: give the slot back, block this process with the op\n";
+          out << "    // left in place, and end the dispatch so the host drains and\n";
+          out << "    // releases it; the service op is then retried.\n";
+          out << "    atomic_fetch_sub_explicit(&__gpga_svc_tail[gid], 1u, memory_order_relaxed);\n";
+          out << "    sched_wait_kind[idx] = GPGA_SCHED_WAIT_SERVICE;\n";
+          out << "    sched_wait_id[idx] = 0xFFFFFFFEu;\n";
+          out << "    sched_wait_time[idx] = 0ul;\n";
+          out << "    sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
+          out << "    *steps_ptr = 0u;\n";
           out << "    return;\n";
           out << "  }\n";
           out << "  uint __gpga_svc_slot = __gpga_svc_index % sched.service_capacity;\n";
@@ -31983,7 +32479,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "  #pragma clang loop unroll(disable)\n";
           out << "  for (uint __gpga_i = 0u; __gpga_i < __gpga_arg_count; ++__gpga_i) {\n";
           out << "    sched_service[__gpga_svc_offset].arg_kind[__gpga_i] =\n";
-          out << "        __gpga_arg_kind[__gpga_i];\n";
+          out << "        __gpga_arg_kind[__gpga_i] | __gpga_arg_sflag[__gpga_i];\n";
           out << "    sched_service[__gpga_svc_offset].arg_width[__gpga_i] =\n";
           out << "        __gpga_arg_width[__gpga_i];\n";
           out << "    sched_service[__gpga_svc_offset].arg_val[__gpga_i] =\n";
@@ -32364,7 +32860,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "        sched_vm_ip[__gpga_vm_idx] = __gpga_ip;\n";
             out << "        return;\n";
             out << "      }\n";
-            out << "      __gpga_ip = __gpga_next_ip;\n";
+            out << "      // Still READY: run its next state (stay on this op).\n";
             out << "      continue;\n";
             out << "    }\n";
           }
@@ -32734,7 +33230,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        sched_vm_ip[__gpga_vm_idx] =\n";
           out << "            (sched_state[idx] == GPGA_SCHED_PROC_READY)\n";
           out << "                ? __gpga_next_ip\n";
-          out << "                : 0u;\n";
+          out << "                : ((sched_wait_kind[idx] == GPGA_SCHED_WAIT_SERVICE &&\n";
+          out << "                    sched_wait_id[idx] == 0xFFFFFFFEu)\n";
+          out << "                       ? __gpga_ip\n";
+          out << "                       : 0u);\n";
           out << "        return;\n";
           out << "      }\n";
           out << "      __gpga_ip = __gpga_next_ip;\n";
@@ -33169,9 +33668,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        return;\n";
           out << "      }\n";
           if (!has_edges && !has_edge_star) {
-          out << "      sched_error[gid] = 1u;\n";
-          out << "      sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
-          out << "      sched_vm_ip[__gpga_vm_idx] = 0u;\n";
+          out << "      // No edge tables: nothing can wake this wait, block forever.\n";
+          out << "      sched_wait_kind[idx] = GPGA_SCHED_WAIT_EDGE;\n";
+          out << "      sched_wait_id[idx] = __gpga_arg;\n";
+          out << "      sched_vm_ip[__gpga_vm_idx] = __gpga_next_ip;\n";
+          out << "      sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
           out << "      return;\n";
           } else {
           out << "      sched_wait_kind[idx] = GPGA_SCHED_WAIT_EDGE;\n";
@@ -33492,6 +33993,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
   std::vector<PackedSignal> packed_signals;
   std::vector<PackedSignal> packed_nb_signals;
   std::unordered_set<std::string> nb_packed_names;
+  std::unordered_set<std::string> nb_array_packed_names;
   bool needs_force_shadow = false;
   if (pack_signals) {
     packed_signals.reserve(module.ports.size() + reg_names.size() +
@@ -33555,7 +34057,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     }
   };
   auto emit_packed_nb_setup = [&](const std::string& count_expr) {
-    if (!pack_nb || packed_nb_signals.empty()) {
+    if (!pack_nb ||
+        (packed_nb_signals.empty() && nb_array_packed_names.empty())) {
       return;
     }
     out << "  uint __gpga_nb_count = " << count_expr << ";\n";
@@ -33563,10 +34066,14 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     for (const auto& sig : packed_signals) {
       int array_size = std::max(1, sig.array_size);
       out << "  __gpga_nb_offset = (__gpga_nb_offset + 7ul) & ~7ul;\n";
-      if (nb_packed_names.count(sig.name) > 0u) {
+      if (nb_packed_names.count(sig.name) > 0u ||
+          nb_array_packed_names.count(sig.name) > 0u) {
         out << "  device " << sig.type << "* nb_" << sig.name
             << " = (device " << sig.type
             << "*)(nb_state + __gpga_nb_offset);\n";
+        out << "  device " << sig.type << "* nbb_" << sig.name
+            << " = (device " << sig.type
+            << "*)(nbb_state + __gpga_nb_offset);\n";
       }
       out << "  __gpga_nb_offset += (ulong)__gpga_nb_count * " << array_size
           << "u * (ulong)sizeof(" << sig.type << ");\n";
@@ -36808,6 +37315,28 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       }
       std::sort(nb_array_nets.begin(), nb_array_nets.end(),
                 [](const Net* a, const Net* b) { return a->name < b->name; });
+      nb_array_packed_names.clear();
+      for (const auto* net : nb_array_nets) {
+        {
+          const std::string __nb_name = MslName(net->name);
+          for (const auto& sig : packed_signals) {
+            if (sig.name == __nb_name) {
+              nb_array_packed_names.insert(__nb_name);
+              break;
+            }
+          }
+        }
+      }
+      std::unordered_map<std::string, int> sched_nba_bitmap_arrays;
+      // Dirty-tracked array NBA shadows need the nb_/nbb_ region and room for
+      // two bitmaps (N >= 2). See gpga_nba_touch2.
+      sched_nba_bitmap_arrays.clear();
+      for (const auto* net : nb_array_nets) {
+        if (net->array_size >= 2 &&
+            nb_array_packed_names.count(MslName(net->name)) > 0u) {
+          sched_nba_bitmap_arrays[net->name] = net->array_size;
+        }
+      }
 
       const bool has_delayed_assigns = !delay_assigns.empty();
       const bool has_services =
@@ -36998,6 +37527,27 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
         std::sort(nb_array_nets.begin(), nb_array_nets.end(),
                   [](const Net* a, const Net* b) { return a->name < b->name; });
+        nb_array_packed_names.clear();
+        for (const auto* net : nb_array_nets) {
+          {
+            const std::string __nb_name = MslName(net->name);
+            for (const auto& sig : packed_signals) {
+              if (sig.name == __nb_name) {
+                nb_array_packed_names.insert(__nb_name);
+                break;
+              }
+            }
+          }
+        }
+        // Dirty-tracked array NBA shadows need the nb_/nbb_ region and room for
+        // two bitmaps (N >= 2). See gpga_nba_touch2.
+        sched_nba_bitmap_arrays.clear();
+        for (const auto* net : nb_array_nets) {
+          if (net->array_size >= 2 &&
+              nb_array_packed_names.count(MslName(net->name)) > 0u) {
+            sched_nba_bitmap_arrays[net->name] = net->array_size;
+          }
+        }
       }
 
       std::unordered_map<const Statement*, uint32_t> monitor_pid;
@@ -37851,8 +38401,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             emit_buffer_param("device " + type + "* " + MslName(net->name));
           }
         }
-        if (pack_nb && !packed_nb_signals.empty()) {
+        if (pack_nb &&
+            (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
           emit_buffer_param("device uchar* nb_state");
+          emit_buffer_param("device uchar* nbb_state");
         }
         if (!pack_nb) {
           for (const auto& target : nb_targets_sorted) {
@@ -38168,7 +38720,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         emit_sched_param_names();
         out << ", pid, idx, steps_ptr, did_work_ptr, finished_ptr, stopped_ptr,"
                " __gpga_time_ptr);\n";
-        out << "  sched_pc[idx] = sched_vm_ip[idx];\n";
+        if (vm_needs_call_group) {
+          // A CallGroup process keeps its state-machine pc in sched_pc; only
+          // mirror the VM ip for processes the VM executes itself.
+          out << "  {\n";
+          out << "    uint __gpga_vm_idx = (gid * GPGA_SCHED_PROC_COUNT) + pid;\n";
+          out << "    uint __gpga_bc_len = sched_vm_proc_bytecode_length[__gpga_vm_idx];\n";
+          out << "    uint __gpga_ip = sched_vm_ip[__gpga_vm_idx];\n";
+          out << "    bool __gpga_in_call_group = (__gpga_bc_len == 0u) ||\n";
+          out << "        (__gpga_ip < __gpga_bc_len &&\n";
+          out << "         (sched_vm_bytecode[sched_vm_proc_bytecode_offset[__gpga_vm_idx] + __gpga_ip] &\n";
+          out << "          GPGA_SCHED_VM_OP_MASK) == GPGA_SCHED_VM_OP_CALL_GROUP);\n";
+          out << "    if (!__gpga_in_call_group) {\n";
+          out << "      sched_pc[idx] = sched_vm_ip[idx];\n";
+          out << "    }\n";
+          out << "  }\n";
+        } else {
+          out << "  sched_pc[idx] = sched_vm_ip[idx];\n";
+        }
       } else {
         out << "  uint __gpga_group = pid / GPGA_SCHED_PROC_GROUP_SIZE;\n";
         out << "  switch (__gpga_group) {\n";
@@ -38515,6 +39084,18 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
       out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
       out << "    sched_error[gid] = 0u;\n";
+      for (const auto& __bm_entry : sched_nba_bitmap_arrays) {
+        const std::string n_s = std::to_string(__bm_entry.second) + "u";
+        out << "    {\n";
+        out << "      device uint* __gpga_bm = (device uint*)(nbb_"
+            << MslName(__bm_entry.first) << " + (gid * " << n_s << "));\n";
+        out << "      #pragma clang loop unroll(disable)\n";
+        out << "      for (uint __gpga_w = 0u; __gpga_w < "
+            << 2 * ((__bm_entry.second + 31) / 32) << "u; ++__gpga_w) {\n";
+        out << "        __gpga_bm[__gpga_w] = 0u;\n";
+        out << "      }\n";
+        out << "    }\n";
+      }
       for (const auto* reg : trireg_nets) {
         out << "    " << decay_name(reg->name) << "[gid] = 0ul;\n";
       }
@@ -38668,9 +39249,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                "u) + " + idx;
             std::string guard =
                 "(" + idx + " < " + std::to_string(info.array_size) + "u)";
-            std::string name =
-                use_nb ? MslNameNext(info.lhs) : MslName(info.lhs);
-            target = name + "[" + base + "]";
+            target = NbaShadowElem2(info.lhs, idx, base, use_nb,
+                                    &sched_nba_bitmap_arrays);
             out << pad2 << "  if " << guard << " {\n";
             out << pad2 << "    " << target << " = "
                 << MaskForWidthExpr(val_expr, info.width) << ";\n";
@@ -39545,21 +40125,35 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "      if ((sched_flags[gid] & GPGA_SCHED_FLAG_ACTIVE_INIT) != 0u) {\n";
       out << "        sched_flags[gid] &= ~GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
       if (!nb_targets_sorted.empty()) {
-        out << "        // Initialize NBA buffers for this delta.\n";
+        out << "        // Initialize NBA shadows and base copies for this delta.\n";
         for (const auto& target : nb_targets_sorted) {
           out << "        nb_" << MslName(target) << "[gid] = "
+              << MslName(target) << "[gid];\n";
+          out << "        nbb_" << MslName(target) << "[gid] = "
               << MslName(target) << "[gid];\n";
         }
       }
       if (!nb_array_nets.empty()) {
-        out << "        // Initialize array NBA buffers.\n";
+        out << "        // Initialize array NBA shadows and base copies\n";
+        out << "        // (dirty-tracked arrays initialize elements on first touch).\n";
         for (const auto* net : nb_array_nets) {
+          if (sched_nba_bitmap_arrays.count(net->name) > 0u) {
+            continue;
+          }
+          const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
+          const bool __has_region =
+              nb_array_packed_names.count(MslName(net->name)) > 0u;
           out << "        #pragma clang loop unroll(disable)\n";
           out << "        for (uint i = 0u; i < " << net->array_size
               << "u; ++i) {\n";
-          out << "          " << MslNameNext(net->name) << "[(gid * "
-              << net->array_size << "u) + i] = " << MslName(net->name)
-              << "[(gid * " << net->array_size << "u) + i];\n";
+          out << "          " << MslNameNext(net->name) << "[" << __e << "] = "
+              << MslName(net->name) << "[" << __e << "];\n";
+          if (__has_region) {
+            out << "          nb_" << MslName(net->name) << "[" << __e << "] = "
+                << MslName(net->name) << "[" << __e << "];\n";
+            out << "          nbb_" << MslName(net->name) << "[" << __e << "] = "
+                << MslName(net->name) << "[" << __e << "];\n";
+          }
           out << "        }\n";
         }
       }
@@ -39635,16 +40229,30 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               : EmitExprSized(*assign.rhs, lhs.width, module, locals_override,
                               sched_regs);
       if (assign.nonblocking) {
-        if (assign.lhs_index) {
+        if (assign.lhs_index ||
+            (!assign.lhs_indices.empty() &&
+             IsArrayNet(module, assign.lhs, nullptr, nullptr))) {
           LvalueInfo next =
-              BuildLvalue(assign, module, locals_override, sched_regs, true);
+              BuildLvalue(assign, module, locals_override, sched_regs, true,
+                          &sched_nba_bitmap_arrays);
           if (next.ok) {
+            std::string value = sized;
+            if (next.is_bit_select) {
+              value = EmitBitSelectUpdate(next.expr, next.bit_index,
+                                          next.base_width, sized);
+            } else if (next.is_range) {
+              value = EmitRangeSelectUpdate(
+                  next.expr,
+                  next.is_indexed_range ? next.range_index
+                                        : std::to_string(next.range_lsb),
+                  next.base_width, next.width, sized);
+            }
             if (!next.guard.empty()) {
               out << pad << "if " << next.guard << " {\n";
-              out << pad << "  " << next.expr << " = " << sized << ";\n";
+              out << pad << "  " << next.expr << " = " << value << ";\n";
               out << pad << "}\n";
             } else {
-              out << pad << next.expr << " = " << sized << ";\n";
+              out << pad << next.expr << " = " << value << ";\n";
             }
           }
           return;
@@ -39842,6 +40450,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         int width = 0;
         std::string val;
         bool wide = false;
+        bool is_signed = false;
       };
 
         auto build_service_args =
@@ -39956,7 +40565,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                  : (wide ? "GPGA_SERVICE_ARG_WIDE"
                                          : "GPGA_SERVICE_ARG_VALUE");
           std::string val = wide ? value : to_ulong(value, width);
-          args->push_back(ServiceArg{kind, width, val, wide});
+          args->push_back(ServiceArg{kind, width, val, wide,
+                                     !is_real && ExprSigned(*arg, module)});
         }
         return true;
       };
@@ -39966,7 +40576,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         std::string pad(indent, ' ');
         for (size_t i = 0; i < args.size(); ++i) {
           out << pad << "    sched_service[__gpga_svc_offset].arg_kind[" << i
-              << "] = " << args[i].kind << ";\n";
+              << "] = " << args[i].kind
+              << (args[i].is_signed ? " | GPGA_SERVICE_ARG_FLAG_SIGNED" : "")
+              << ";\n";
           out << pad << "    sched_service[__gpga_svc_offset].arg_width[" << i
               << "] = " << args[i].width << "u;\n";
           if (args[i].wide) {
@@ -40047,6 +40659,47 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             continue;
           }
           if (name == "$fgets" && i == 0) {
+            if (arg->kind != ExprKind::kIdentifier) {
+              return false;
+            }
+            uint32_t id = 0;
+            if (!string_id_for(arg->ident, &id)) {
+              return false;
+            }
+            int width = SignalWidth(module, arg->ident);
+            if (width <= 0) {
+              width = 1;
+            }
+            args->push_back(ServiceArg{"GPGA_SERVICE_ARG_IDENT", width,
+                                       std::to_string(id) + "ul"});
+            continue;
+          }
+          if ((name == "$test$plusargs" || name == "$value$plusargs") &&
+              i == 0) {
+            // The pattern goes to the host as a string (also the format id).
+            uint32_t id = 0;
+            if (arg->kind == ExprKind::kString) {
+              if (!string_id_for(arg->string_value, &id)) {
+                return false;
+              }
+              *format_id_expr = std::to_string(id) + "u";
+              args->push_back(ServiceArg{"GPGA_SERVICE_ARG_STRING", 0,
+                                         std::to_string(id) + "ul"});
+              continue;
+            }
+            if (arg->kind == ExprKind::kIdentifier) {
+              if (!string_id_for(arg->ident, &id)) {
+                return false;
+              }
+              *format_id_expr = std::to_string(id) + "u";
+              args->push_back(ServiceArg{"GPGA_SERVICE_ARG_IDENT", 0,
+                                         std::to_string(id) + "ul"});
+              continue;
+            }
+            return false;
+          }
+          if (name == "$value$plusargs" && i >= 1) {
+            // Destination variable: the host writes the parsed value back.
             if (arg->kind != ExprKind::kIdentifier) {
               return false;
             }
@@ -40150,7 +40803,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                  : (wide ? "GPGA_SERVICE_ARG_WIDE"
                                          : "GPGA_SERVICE_ARG_VALUE");
           std::string val = wide ? value : to_ulong(value, width);
-          args->push_back(ServiceArg{kind, width, val, wide});
+          args->push_back(ServiceArg{kind, width, val, wide,
+                                     !is_real && ExprSigned(*arg, module)});
         }
         return true;
       };
@@ -40664,7 +41318,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             return true;
           }
           if (stmt.kind == StatementKind::kTaskCall) {
-            return !IsSystemTaskName(stmt.task_name);
+            return !IsSystemTaskName(stmt.task_name) ||
+                 SystemTaskBlocksForHost(stmt.task_name);
           }
           if (stmt.kind == StatementKind::kEventTrigger) {
             return false;
@@ -41136,6 +41791,16 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             const auto& emit_inline_stmt_fn) -> void {
       if (IsSystemTaskName(stmt.task_name)) {
         emit_system_task(stmt, indent);
+        if (SystemTaskBlocksForHost(stmt.task_name) && resume_pc >= 0) {
+          std::string pad(indent, ' ');
+          out << pad << "if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
+          out << pad << "  // Performed by the host between dispatches: wait for it.\n";
+          out << pad << "  sched_wait_kind[idx] = GPGA_SCHED_WAIT_SERVICE;\n";
+          out << pad << "  sched_wait_time[idx] = 0ul;\n";
+          out << pad << "  sched_pc[idx] = " << resume_pc << "u;\n";
+          out << pad << "  sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
+          out << pad << "}\n";
+        }
         return;
       }
       const Task* task = FindTask(module, stmt.task_name);
@@ -42135,6 +42800,14 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               continue;
             }
             const ForkInfo& info = it->second;
+            if (info.children.empty()) {
+              // Fork with no branches: nothing to spawn or join.
+              out << "                  sched_pc[idx] = " << next_pc << "u;\n";
+              out << "                  sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
+              out << "                  break;\n";
+              out << "                }\n";
+              continue;
+            }
             for (int child : info.children) {
               out << "                  {\n";
               out << "                    uint cidx = gpga_sched_index(gid, "
@@ -42808,34 +43481,86 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "    }\n";
       out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_NBA) {\n";
       if (!nb_targets_sorted.empty()) {
-        out << "      // Commit scalar NBAs.\n";
+        out << "      // Commit scalar NBAs: only targets whose NBA shadow differs\n";
+        out << "      // from the delta-start base, so blocking writes survive.\n";
         for (const auto& target : nb_targets_sorted) {
+          const std::string __nb = "nb_" + MslName(target) + "[gid]";
+          const std::string __changed = NbaElemChangedExpr(
+              {{__nb, "nbb_" + MslName(target) + "[gid]"}},
+              SignalWidth(module, target));
           bool has_override =
               force_target_index.count(target) > 0 ||
               passign_target_index.count(target) > 0;
+          out << "      if " << __changed << " {\n";
           if (has_override) {
             std::string override_cond = override_active_expr(target);
-            out << "      if (" << override_cond << ") {\n";
-            out << "        " << shadow_name(target) << "[gid] = nb_"
-                << MslName(target) << "[gid];\n";
-            out << "      } else {\n";
-            out << "        " << MslName(target) << "[gid] = nb_"
-                << MslName(target) << "[gid];\n";
-            out << "      }\n";
+            out << "        if (" << override_cond << ") {\n";
+            out << "          " << shadow_name(target) << "[gid] = " << __nb << ";\n";
+            out << "        } else {\n";
+            out << "          " << MslName(target) << "[gid] = " << __nb << ";\n";
+            out << "        }\n";
           } else {
-            out << "      " << MslName(target) << "[gid] = nb_"
-                << MslName(target) << "[gid];\n";
+            out << "        " << MslName(target) << "[gid] = " << __nb << ";\n";
           }
+          out << "      }\n";
         }
       }
-        if (!nb_array_nets.empty()) {
-          out << "      // Commit array NBAs.\n";
-          for (const auto* net : nb_array_nets) {
-            out << "      #pragma clang loop unroll(disable)\n";
-            out << "      for (uint i = 0u; i < " << net->array_size << "u; ++i) {\n";
-          out << "        " << MslName(net->name) << "[(gid * "
-              << net->array_size << "u) + i] = " << MslNameNext(net->name)
-              << "[(gid * " << net->array_size << "u) + i];\n";
+      if (!nb_array_nets.empty()) {
+        out << "      // Commit array NBAs element-wise against the delta-start base:\n";
+        out << "      // VM writes land in nb_state, non-VM writes in *_next.\n";
+        for (const auto* net : nb_array_nets) {
+          if (sched_nba_bitmap_arrays.count(net->name) > 0u) {
+            // Dirty-tracked: commit the touched elements (VM shadow first).
+            const std::string n_s = std::to_string(net->array_size) + "u";
+            const std::string w_s =
+                std::to_string((net->array_size + 31) / 32) + "u";
+            const std::string cv = MslName(net->name);
+            out << "      {\n";
+            out << "        device uint* __gpga_bm = (device uint*)(nbb_" << cv
+                << " + (gid * " << n_s << "));\n";
+            out << "        #pragma clang loop unroll(disable)\n";
+            out << "        for (uint __gpga_w = 0u; __gpga_w < " << w_s
+                << "; ++__gpga_w) {\n";
+            out << "          uint __gpga_vm = __gpga_bm[__gpga_w];\n";
+            out << "          uint __gpga_sm = __gpga_bm[" << w_s
+                << " + __gpga_w];\n";
+            out << "          uint __gpga_m = __gpga_vm | __gpga_sm;\n";
+            out << "          if (__gpga_m == 0u) {\n";
+            out << "            continue;\n";
+            out << "          }\n";
+            out << "          __gpga_bm[__gpga_w] = 0u;\n";
+            out << "          __gpga_bm[" << w_s << " + __gpga_w] = 0u;\n";
+            out << "          while (__gpga_m != 0u) {\n";
+            out << "            uint __gpga_bit = ctz(__gpga_m);\n";
+            out << "            __gpga_m &= (__gpga_m - 1u);\n";
+            out << "            uint __gpga_e = (gid * " << n_s
+                << ") + (__gpga_w << 5u) + __gpga_bit;\n";
+            out << "            " << cv << "[__gpga_e] = (((__gpga_vm >> __gpga_bit) & 1u) != 0u)\n";
+            out << "                ? nb_" << cv << "[__gpga_e] : "
+                << MslNameNext(net->name) << "[__gpga_e];\n";
+            out << "          }\n";
+            out << "        }\n";
+            out << "      }\n";
+            continue;
+          }
+          const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
+          const std::string __cur = MslName(net->name) + "[" + __e + "]";
+          const std::string __nx = MslNameNext(net->name) + "[" + __e + "]";
+          const bool __has_region =
+              nb_array_packed_names.count(MslName(net->name)) > 0u;
+          out << "      #pragma clang loop unroll(disable)\n";
+          out << "      for (uint i = 0u; i < " << net->array_size << "u; ++i) {\n";
+          if (__has_region) {
+            const std::string __b = "nbb_" + MslName(net->name) + "[" + __e + "]";
+            const std::string __vm = "nb_" + MslName(net->name) + "[" + __e + "]";
+            out << "        if " << NbaElemChangedExpr({{__vm, __b}}, net->width) << " {\n";
+            out << "          " << __cur << " = " << __vm << ";\n";
+            out << "        } else if " << NbaElemChangedExpr({{__nx, __b}}, net->width) << " {\n";
+            out << "          " << __cur << " = " << __nx << ";\n";
+            out << "        }\n";
+          } else {
+            out << "        " << __cur << " = " << __nx << ";\n";
+          }
           out << "      }\n";
         }
       }
@@ -43044,6 +43769,22 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "          steps = 0u;\n";
       out << "        }\n";
       out << "        continue;\n";
+      out << "      }\n";
+      out << "      // A process blocked on a host service ($readmemh, $fopen, ...)\n";
+      out << "      // completes at the current time: yield before advancing time.\n";
+      out << "      {\n";
+      out << "        bool __gpga_svc_wait = false;\n";
+      out << "        #pragma clang loop unroll(disable)\n";
+      out << "        for (uint pid = 0u; pid < GPGA_SCHED_PROC_COUNT; ++pid) {\n";
+      out << "          if (sched_wait_kind[gpga_sched_index(gid, pid)] ==\n";
+      out << "              GPGA_SCHED_WAIT_SERVICE) {\n";
+      out << "            __gpga_svc_wait = true;\n";
+      out << "            break;\n";
+      out << "          }\n";
+      out << "        }\n";
+      out << "        if (__gpga_svc_wait) {\n";
+      out << "          break;\n";
+      out << "        }\n";
       out << "      }\n";
       out << "      // Advance time to next wakeup.\n";
       out << "      bool have_time = false;\n";
@@ -46344,7 +47085,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       emit_sched_param_decls(2);
       out << ",\n  uint pid,\n  uint delay_id,\n  ulong val,\n"
              "  uint idx_val,\n  bool use_nb) {\n";
-      out << "  if (delay_id >= GPGA_SCHED_VM_DELAY_COUNT) {\n";
+      out << "  if (delay_id >= GPGA_SCHED_DELAY_COUNT) {\n";
       out << "    return false;\n";
       out << "  }\n";
       out << "  const GpgaSchedVmDelayAssignEntry __gpga_entry =\n";
@@ -46359,7 +47100,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "      sched_vm_signal_entry[__gpga_entry.signal_id];\n";
       out << "  bool __gpga_is_real =\n";
       out << "      ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u);\n";
-      if (pack_nb && !packed_nb_signals.empty()) {
+      if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
         out << "  device uchar* __gpga_state = use_nb ? nb_state : gpga_state;\n";
       } else {
         out << "  (void)use_nb;\n";
@@ -46383,6 +47124,25 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "        (ulong)idx_val;\n";
       out << "    __gpga_val_addr = (ulong)__gpga_sig.val_offset +\n";
       out << "        __gpga_elem * __gpga_stride;\n";
+      if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
+        // Dirty-tracked array NBA shadow ([0, W) bitmap half; see
+        // gpga_nba_touch2): first touch copies the current element.
+        out << "    if (use_nb && __gpga_entry.array_size >= 2u) {\n";
+        out << "      device uint* __gpga_bm = (device uint*)(nbb_state +\n";
+        out << "          (ulong)__gpga_sig.val_offset + __gpga_base * __gpga_stride);\n";
+        out << "      uint __gpga_bw = idx_val >> 5u;\n";
+        out << "      uint __gpga_bb = 1u << (idx_val & 31u);\n";
+        out << "      if ((__gpga_bm[__gpga_bw] & __gpga_bb) == 0u) {\n";
+        out << "        __gpga_bm[__gpga_bw] |= __gpga_bb;\n";
+        out << "        uint __gpga_cw = (uint)(__gpga_stride >> 2ul);\n";
+        out << "        #pragma clang loop unroll(disable)\n";
+        out << "        for (uint __gpga_k = 0u; __gpga_k < __gpga_cw; ++__gpga_k) {\n";
+        out << "          ((device uint*)(nb_state + __gpga_val_addr))[__gpga_k] =\n";
+        out << "              ((device uint*)(gpga_state + __gpga_val_addr))[__gpga_k];\n";
+        out << "        }\n";
+        out << "      }\n";
+        out << "    }\n";
+      }
       out << "  } else if (__gpga_sig.array_size != 1u) {\n";
       out << "    return false;\n";
       out << "  }\n";
@@ -46457,7 +47217,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "      sched_vm_signal_entry[__gpga_entry.signal_id];\n";
       out << "  bool __gpga_is_real =\n";
       out << "      ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u);\n";
-      if (pack_nb && !packed_nb_signals.empty()) {
+      if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
         out << "  device uchar* __gpga_state = use_nb ? nb_state : gpga_state;\n";
       } else {
         out << "  (void)use_nb;\n";
@@ -46517,6 +47277,25 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "        (ulong)idx_val;\n";
       out << "    __gpga_val_addr = (ulong)__gpga_sig.val_offset +\n";
       out << "        __gpga_elem * __gpga_stride;\n";
+      if (pack_nb && (!packed_nb_signals.empty() || !nb_array_packed_names.empty())) {
+        // Dirty-tracked array NBA shadow ([0, W) bitmap half; see
+        // gpga_nba_touch2): first touch copies the current element.
+        out << "    if (use_nb && __gpga_entry.array_size >= 2u) {\n";
+        out << "      device uint* __gpga_bm = (device uint*)(nbb_state +\n";
+        out << "          (ulong)__gpga_sig.val_offset + __gpga_base * __gpga_stride);\n";
+        out << "      uint __gpga_bw = idx_val >> 5u;\n";
+        out << "      uint __gpga_bb = 1u << (idx_val & 31u);\n";
+        out << "      if ((__gpga_bm[__gpga_bw] & __gpga_bb) == 0u) {\n";
+        out << "        __gpga_bm[__gpga_bw] |= __gpga_bb;\n";
+        out << "        uint __gpga_cw = (uint)(__gpga_stride >> 2ul);\n";
+        out << "        #pragma clang loop unroll(disable)\n";
+        out << "        for (uint __gpga_k = 0u; __gpga_k < __gpga_cw; ++__gpga_k) {\n";
+        out << "          ((device uint*)(nb_state + __gpga_val_addr))[__gpga_k] =\n";
+        out << "              ((device uint*)(gpga_state + __gpga_val_addr))[__gpga_k];\n";
+        out << "        }\n";
+        out << "      }\n";
+        out << "    }\n";
+      }
       out << "  } else if (__gpga_sig.array_size != 1u) {\n";
       out << "    return false;\n";
       out << "  }\n";
@@ -47531,6 +48310,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "  ulong __gpga_arg_xz[__gpga_arg_capacity];\n";
       out << "  uint __gpga_arg_width[__gpga_arg_capacity];\n";
       out << "  uint __gpga_arg_kind[__gpga_arg_capacity];\n";
+      out << "  uint __gpga_arg_sflag[__gpga_arg_capacity];\n";
       if (service_wide_words > 0u) {
         out << "  ulong __gpga_arg_wide_val[__gpga_arg_capacity * "
                "GPGA_SCHED_SERVICE_WIDE_WORDS];\n";
@@ -47758,6 +48538,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "    __gpga_arg_xz[__gpga_i] = __gpga_xz;\n";
       out << "    __gpga_arg_width[__gpga_i] = __gpga_width;\n";
       out << "    __gpga_arg_kind[__gpga_i] = __gpga_service_kind;\n";
+          out << "    __gpga_arg_sflag[__gpga_i] = ((__gpga_arg.flags & GPGA_SCHED_VM_SERVICE_ARG_FLAG_SIGNED) != 0u) ? GPGA_SERVICE_ARG_FLAG_SIGNED : 0u;\n";
       out << "  }\n";
       out << "  if (!__gpga_ok) {\n";
       out << "    sched_error[gid] = 1u;\n";
@@ -47780,8 +48561,15 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "      &__gpga_svc_tail[gid], 1u, memory_order_relaxed);\n";
       out << "  uint __gpga_svc_used = __gpga_svc_index - __gpga_svc_head;\n";
       out << "  if (__gpga_svc_used >= sched.service_capacity) {\n";
-      out << "    sched_error[gid] = 1u;\n";
-      out << "    sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
+      out << "    // Ring full: give the slot back, block this process with the op\n";
+      out << "    // left in place, and end the dispatch so the host drains and\n";
+      out << "    // releases it; the service op is then retried.\n";
+      out << "    atomic_fetch_sub_explicit(&__gpga_svc_tail[gid], 1u, memory_order_relaxed);\n";
+      out << "    sched_wait_kind[idx] = GPGA_SCHED_WAIT_SERVICE;\n";
+      out << "    sched_wait_id[idx] = 0xFFFFFFFEu;\n";
+      out << "    sched_wait_time[idx] = 0ul;\n";
+      out << "    sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
+      out << "    *steps_ptr = 0u;\n";
       out << "    return;\n";
       out << "  }\n";
       out << "  uint __gpga_svc_slot = __gpga_svc_index % sched.service_capacity;\n";
@@ -47794,7 +48582,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "  #pragma clang loop unroll(disable)\n";
       out << "  for (uint __gpga_i = 0u; __gpga_i < __gpga_arg_count; ++__gpga_i) {\n";
       out << "    sched_service[__gpga_svc_offset].arg_kind[__gpga_i] =\n";
-      out << "        __gpga_arg_kind[__gpga_i];\n";
+      out << "        __gpga_arg_kind[__gpga_i] | __gpga_arg_sflag[__gpga_i];\n";
       out << "    sched_service[__gpga_svc_offset].arg_width[__gpga_i] =\n";
       out << "        __gpga_arg_width[__gpga_i];\n";
       out << "    sched_service[__gpga_svc_offset].arg_val[__gpga_i] =\n";
@@ -48152,7 +48940,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "        sched_vm_ip[__gpga_vm_idx] = __gpga_ip;\n";
         out << "        return;\n";
         out << "      }\n";
-        out << "      __gpga_ip = __gpga_next_ip;\n";
+        out << "      // Still READY: run its next state (stay on this op).\n";
         out << "      continue;\n";
         out << "    }\n";
       }
@@ -48504,7 +49292,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "        sched_vm_ip[__gpga_vm_idx] =\n";
       out << "            (sched_state[idx] == GPGA_SCHED_PROC_READY)\n";
       out << "                ? __gpga_next_ip\n";
-      out << "                : 0u;\n";
+      out << "                : ((sched_wait_kind[idx] == GPGA_SCHED_WAIT_SERVICE &&\n";
+      out << "                    sched_wait_id[idx] == 0xFFFFFFFEu)\n";
+      out << "                       ? __gpga_ip\n";
+      out << "                       : 0u);\n";
       out << "        return;\n";
       out << "      }\n";
       out << "      __gpga_ip = __gpga_next_ip;\n";
@@ -48939,9 +49730,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "        return;\n";
       out << "      }\n";
       if (!has_edges && !has_edge_star) {
-      out << "      sched_error[gid] = 1u;\n";
-      out << "      sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
-      out << "      sched_vm_ip[__gpga_vm_idx] = 0u;\n";
+      out << "      // No edge tables: nothing can wake this wait, block forever.\n";
+      out << "      sched_wait_kind[idx] = GPGA_SCHED_WAIT_EDGE;\n";
+      out << "      sched_wait_id[idx] = __gpga_arg;\n";
+      out << "      sched_vm_ip[__gpga_vm_idx] = __gpga_next_ip;\n";
+      out << "      sched_state[idx] = GPGA_SCHED_PROC_BLOCKED;\n";
       out << "      return;\n";
       } else {
       out << "      sched_wait_kind[idx] = GPGA_SCHED_WAIT_EDGE;\n";

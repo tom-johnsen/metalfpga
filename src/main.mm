@@ -3323,7 +3323,11 @@ std::string FormatBits(uint64_t value, uint64_t xz, uint32_t width, int base,
     int shift = i * group;
     uint64_t group_mask = ((1ull << group) - 1ull) << shift;
     if (has_xz && (xz & group_mask) != 0ull) {
-      out.push_back('x');
+      // IEEE 1364: a digit whose bits are all unknown prints x, a partly
+      // unknown digit prints X. (Computed values do not keep X and Z apart,
+      // so Z is not distinguished.)
+      const uint64_t full = group_mask & mask;
+      out.push_back((xz & group_mask) == full ? 'x' : 'X');
       continue;
     }
     uint64_t digit = (value >> shift) & ((1ull << group) - 1ull);
@@ -3496,7 +3500,7 @@ std::string FormatNumeric(const gpga::ServiceArgView& arg, char spec,
     if (spec == 'h' || spec == 'x') {
       return FormatWideBits(val, xz, arg.width, 16, has_xz);
     }
-    if (spec == 'u' || spec == 't') {
+    if (spec == 'u' || spec == 't' || !arg.is_signed) {
       return FormatWideUnsigned(val, arg.width);
     }
     return FormatWideSigned(val, arg.width);
@@ -3532,7 +3536,7 @@ std::string FormatNumeric(const gpga::ServiceArgView& arg, char spec,
     text = ApplyPadding(text, g_time_format.min_width, false);
     return text + g_time_format.suffix;
   }
-  if (spec == 'u') {
+  if (spec == 'u' || !arg.is_signed) {
     uint64_t mask = MaskForWidth(width);
     return std::to_string(arg.value & mask);
   }
@@ -3742,7 +3746,7 @@ std::string FormatWithSpec(const std::string& fmt,
                            bool has_xz,
                            const gpga::ModuleInfo* module,
                            const std::unordered_map<std::string, gpga::MetalBuffer>* buffers,
-                           uint32_t gid) {
+                           uint32_t gid, size_t* next_index = nullptr) {
   std::ostringstream oss;
   size_t arg_index = start_index;
   for (size_t i = 0; i < fmt.size(); ++i) {
@@ -3812,11 +3816,28 @@ std::string FormatWithSpec(const std::string& fmt,
         max_bytes = std::min(max_bytes, sizeof(uint64_t));
         text = UnpackStringBits(arg.value, max_bytes);
       }
+    } else if (spec == 'v') {
+      const auto& arg = args[arg_index];
+      uint32_t bits = std::max<uint32_t>(1u, std::min<uint32_t>(arg.width, 64u));
+      for (uint32_t b = bits; b-- > 0u;) {
+        const bool unknown = has_xz && ((arg.xz >> b) & 1ull) != 0ull;
+        const bool one = ((arg.value >> b) & 1ull) != 0ull;
+        if (!text.empty()) {
+          text += "_";
+        }
+        // Computed 4-state values do not keep X and Z apart (the value bit
+        // under an X/Z bit is not reliable), so every unknown bit is StX.
+        (void)one;
+        text += unknown ? "StX" : (one ? "St1" : "St0");
+      }
     } else {
       text = FormatArg(args[arg_index], spec, precision, strings, has_xz);
     }
     ++arg_index;
     oss << ApplyPadding(std::move(text), width, zero_pad);
+  }
+  if (next_index) {
+    *next_index = arg_index;
   }
   return oss.str();
 }
@@ -3840,6 +3861,59 @@ std::string FormatDefaultArgs(const std::vector<gpga::ServiceArgView>& args,
     }
   }
   return oss.str();
+}
+
+// Verilog $display semantics: every string-literal argument is a format for
+// the arguments that follow it. Lines without a later string literal keep the
+// previous formatting exactly.
+std::string FormatDisplayLine(const std::string& fmt,
+                              const std::vector<gpga::ServiceArgView>& args,
+                              size_t start_index,
+                              const gpga::ServiceStringTable& strings,
+                              bool has_xz, const gpga::ModuleInfo* module,
+                              const std::unordered_map<std::string, gpga::MetalBuffer>* buffers,
+                              uint32_t gid) {
+  size_t next = start_index;
+  std::string head;
+  if (!fmt.empty()) {
+    head = FormatWithSpec(fmt, args, start_index, strings, has_xz, module,
+                          buffers, gid, &next);
+  } else {
+    next = 0;
+  }
+  bool later_format = false;
+  for (size_t k = next; k < args.size(); ++k) {
+    if (args[k].kind == gpga::ServiceArgKind::kString) {
+      later_format = true;
+      break;
+    }
+  }
+  if (!later_format) {
+    return fmt.empty() ? FormatDefaultArgs(args, strings, has_xz) : head;
+  }
+  std::string out = head;
+  size_t i = next;
+  while (i < args.size()) {
+    if (args[i].kind == gpga::ServiceArgKind::kString) {
+      const std::string sub =
+          ResolveString(strings, static_cast<uint32_t>(args[i].value));
+      size_t after = i + 1;
+      // Formatted pieces concatenate directly (spacing is in the format).
+      out += FormatWithSpec(sub, args, i + 1, strings, has_xz, module,
+                            buffers, gid, &after);
+      i = after;
+      continue;
+    }
+    std::vector<gpga::ServiceArgView> one(1, args[i]);
+    // Keep the existing convention for unformatted values: separated by a
+    // space from what precedes them.
+    if (!out.empty()) {
+      out += " ";
+    }
+    out += FormatDefaultArgs(one, strings, has_xz);
+    ++i;
+  }
+  return out;
 }
 
 struct DecodedServiceRecord {
@@ -3891,8 +3965,12 @@ void DecodeServiceRecords(const void* records, uint32_t record_count,
     record.args.reserve(arg_count);
     for (uint32_t a = 0; a < arg_count; ++a) {
       gpga::ServiceArgView arg;
-      arg.kind = static_cast<gpga::ServiceArgKind>(
-          ReadU32(rec, arg_kind_offset + sizeof(uint32_t) * a));
+      const uint32_t raw_kind =
+          ReadU32(rec, arg_kind_offset + sizeof(uint32_t) * a);
+      constexpr uint32_t kServiceArgFlagSigned = 1u << 31u;
+      arg.is_signed = (raw_kind & kServiceArgFlagSigned) != 0u;
+      arg.kind = static_cast<gpga::ServiceArgKind>(raw_kind &
+                                                   ~kServiceArgFlagSigned);
       arg.width = ReadU32(rec, arg_width_offset + sizeof(uint32_t) * a);
       arg.value = ReadU64(rec, arg_val_offset + sizeof(uint64_t) * a);
       if (has_xz) {
@@ -5446,6 +5524,8 @@ bool HandleServiceRecords(
                         error)) {
           return false;
         }
+        // VM processes block on $dumpvars so the dump starts exactly here.
+        resume_if_waiting(rec, record_index, 0u);
         std::cout << "$dumpvars (pid=" << rec.pid << ")";
         for (const auto& arg : rec.args) {
           std::cout << " ";
@@ -5508,8 +5588,7 @@ bool HandleServiceRecords(
           start_index = 1;
         }
         std::string line =
-            fmt.empty() ? FormatDefaultArgs(rec.args, strings, four_state)
-                        : FormatWithSpec(fmt, rec.args, start_index, strings,
+            FormatDisplayLine(fmt, rec.args, start_index, strings,
                                          four_state, &module, buffers, gid);
         std::cout << line;
         if (rec.kind != gpga::ServiceKind::kWrite) {
@@ -5537,8 +5616,7 @@ bool HandleServiceRecords(
           start_index = 1;
         }
         std::string line =
-            fmt.empty() ? FormatDefaultArgs(fmt_args, strings, four_state)
-                        : FormatWithSpec(fmt, fmt_args, start_index, strings,
+            FormatDisplayLine(fmt, fmt_args, start_index, strings,
                                          four_state, &module, buffers, gid);
         write_output_arg(rec.args.front(), 0, line, nullptr);
         break;
@@ -5692,8 +5770,7 @@ bool HandleServiceRecords(
           start_index = 1;
         }
         std::string line =
-            fmt.empty() ? FormatDefaultArgs(fmt_args, strings, four_state)
-                        : FormatWithSpec(fmt, fmt_args, start_index, strings,
+            FormatDisplayLine(fmt, fmt_args, start_index, strings,
                                          four_state, &module, buffers, gid);
         std::fwrite(line.data(), 1, line.size(), file_it->second.file);
         if (rec.kind == gpga::ServiceKind::kFdisplay) {
@@ -6290,6 +6367,9 @@ bool HandleServiceRecords(
                           instance_count, start, end, error)) {
           return false;
         }
+        // VM processes block on $readmemh/$readmemb until the file is
+        // loaded; release the issuing process (no-op if it is not waiting).
+        resume_if_waiting(rec, record_index, 0u);
         std::cout << label << " \"" << filename << "\" (pid=" << rec.pid << ")";
         for (const auto& arg : rec.args) {
           std::cout << " ";
@@ -7243,7 +7323,12 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
   const bool has_dumpvars = ModuleUsesDumpvars(module);
   const uint32_t vcd_step_budget = (vcd_steps > 0u) ? vcd_steps : 1u;
   uint32_t effective_max_steps = max_steps;
-  if (has_dumpvars) {
+  // The small VCD step budget is only needed while a dump is active. VM
+  // processes block on $dumpvars (the dispatch yields exactly there), so for
+  // VM designs use the normal budget until the VCD starts. Non-VM processes
+  // do not block, so keep the conservative clamp for them.
+  const bool vcd_clamp_always = has_dumpvars && !sched.vm_enabled;
+  if (vcd_clamp_always) {
     effective_max_steps = vcd_step_budget;
   }
 
@@ -7359,9 +7444,12 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
     const uint32_t kStatusStopped = 4u;
     const uint32_t kStatusIdle = 1u;
     uint32_t last_status_val = std::numeric_limits<uint32_t>::max();
+    bool service_overflow_seen = false;
     for (uint64_t iter = 0ull;; ++iter) {
       if (sched_params && has_dumpvars) {
-        sched_params->max_steps = vcd_step_budget;
+        sched_params->max_steps = (vcd_clamp_always || vcd.active())
+                                      ? vcd_step_budget
+                                      : max_steps;
       }
       if (sched_halt_mode && g_halt_request != 0) {
         for (uint32_t gid = 0; gid < count; ++gid) {
@@ -7521,6 +7609,7 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
           uint32_t head = heads ? heads[gid] : 0u;
           uint32_t used = tail - head;
           if (used > service_capacity) {
+            service_overflow_seen = true;
             std::cerr << "warning: service record overflow (gid=" << gid
                       << ", used=" << used << ", capacity="
                       << service_capacity << ")\n";
@@ -8072,7 +8161,72 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
       const bool should_stop = status_val == kStatusFinished ||
           status_val == kStatusStopped || status_val == kStatusError ||
           saw_finish;
-      if (status_val == kStatusIdle && has_dumpvars && !should_stop) {
+      // `idle` from the GPU means no process was runnable. A process that was
+      // blocked on a service may have been resumed by the host while draining
+      // service records above; in that case the simulation is not finished.
+      // Release processes that blocked because the service-record ring was
+      // full (wait id 0xFFFFFFFE): the ring has just been drained, so the
+      // service op they stopped on can be retried.
+      if (status_val == kStatusIdle && !should_stop && sched.proc_count > 0u) {
+        auto kind_it = buffers.find("sched_wait_kind");
+        auto id_it = buffers.find("sched_wait_id");
+        auto st_it = buffers.find("sched_state");
+        if (kind_it != buffers.end() && id_it != buffers.end() &&
+            st_it != buffers.end() && kind_it->second.contents() &&
+            id_it->second.contents() && st_it->second.contents()) {
+          auto* wait_kind = static_cast<uint32_t*>(kind_it->second.contents());
+          auto* wait_id = static_cast<uint32_t*>(id_it->second.contents());
+          auto* proc_state = static_cast<uint32_t*>(st_it->second.contents());
+          const size_t total = static_cast<size_t>(count) *
+                               static_cast<size_t>(sched.proc_count);
+          const size_t bytes = total * sizeof(uint32_t);
+          if (kind_it->second.length() >= bytes &&
+              id_it->second.length() >= bytes &&
+              st_it->second.length() >= bytes) {
+            for (size_t i = 0; i < total; ++i) {
+              if (wait_kind[i] == GPGA_SCHED_WAIT_SERVICE &&
+                  wait_id[i] == 0xFFFFFFFEu) {
+                wait_kind[i] = GPGA_SCHED_WAIT_NONE;
+                wait_id[i] = 0u;
+                proc_state[i] = GPGA_SCHED_PROC_READY;
+              }
+            }
+          }
+        }
+      }
+      // The kernel reports FINISHED itself once no future event exists (no
+      // ready process, no time wakeup, no pending service). `idle` therefore
+      // means it yielded: its step budget ran out, or a process is waiting on
+      // a host service. Keep going unless a process is still waiting on a
+      // service the host did not resume (nothing could make progress).
+      bool host_resumed_proc = false;
+      bool service_still_pending = false;
+      if (status_val == kStatusIdle && !should_stop && sched.proc_count > 0u) {
+        auto state_it = buffers.find("sched_state");
+        auto kind_it = buffers.find("sched_wait_kind");
+        const size_t total = static_cast<size_t>(count) *
+                             static_cast<size_t>(sched.proc_count);
+        if (state_it != buffers.end() && state_it->second.contents() &&
+            state_it->second.length() >= total * sizeof(uint32_t)) {
+          const auto* proc_state =
+              static_cast<const uint32_t*>(state_it->second.contents());
+          const uint32_t* wait_kind = nullptr;
+          if (kind_it != buffers.end() && kind_it->second.contents() &&
+              kind_it->second.length() >= total * sizeof(uint32_t)) {
+            wait_kind = static_cast<const uint32_t*>(kind_it->second.contents());
+          }
+          for (size_t i = 0; i < total; ++i) {
+            if (proc_state[i] == GPGA_SCHED_PROC_READY) {
+              host_resumed_proc = true;
+            } else if (wait_kind && proc_state[i] == GPGA_SCHED_PROC_BLOCKED &&
+                       wait_kind[i] == GPGA_SCHED_WAIT_SERVICE) {
+              service_still_pending = true;
+            }
+          }
+        }
+      }
+      if (status_val == kStatusIdle && !should_stop &&
+          (has_dumpvars || host_resumed_proc || !service_still_pending)) {
         continue;
       }
       if (should_stop || status_val == kStatusIdle) {
@@ -8081,6 +8235,24 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
         }
         vcd.FinalSnapshot(buffers);
         vcd.Close();
+        if (status_val == kStatusError) {
+          uint32_t sched_error_code = 0u;
+          auto err_it = buffers.find("sched_error");
+          if (err_it != buffers.end() && err_it->second.contents()) {
+            sched_error_code =
+                static_cast<const uint32_t*>(err_it->second.contents())[0];
+          }
+          if (error) {
+            *error = "simulation aborted by a scheduler error (sched_error=" +
+                     std::to_string(sched_error_code) +
+                     "); rerun with --run-verbose for details";
+            if (service_overflow_seen) {
+              *error += " (service record buffer overflowed: rerun with a "
+                        "larger --service-capacity)";
+            }
+          }
+          return false;
+        }
         break;
       }
     }

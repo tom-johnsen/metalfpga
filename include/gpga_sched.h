@@ -67,6 +67,7 @@ constant constexpr uint GPGA_SERVICE_ARG_IDENT = 1u; ///< Service argument is an
 constant constexpr uint GPGA_SERVICE_ARG_STRING = 2u; ///< Service argument is a string.
 constant constexpr uint GPGA_SERVICE_ARG_REAL = 3u; ///< Service argument is a real.
 constant constexpr uint GPGA_SERVICE_ARG_WIDE = 4u; ///< Service argument is a wide value.
+constant constexpr uint GPGA_SERVICE_ARG_FLAG_SIGNED = 1u << 31u; ///< Record kind flag: value is signed.
 constant constexpr uint GPGA_SERVICE_KIND_DISPLAY = 0u; ///< $display service.
 constant constexpr uint GPGA_SERVICE_KIND_MONITOR = 1u; ///< $monitor service.
 constant constexpr uint GPGA_SERVICE_KIND_FINISH = 2u; ///< $finish service.
@@ -353,6 +354,7 @@ constant constexpr uint GPGA_SCHED_VM_SERVICE_FLAG_STOP = 1u << 8u; ///< Stop re
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_FLAG_EXPR = 1u << 0u; ///< Argument is an expression.
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_FLAG_TIME = 1u << 1u; ///< Argument is a time value.
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_FLAG_STIME = 1u << 2u; ///< Argument is a signed time value.
+constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_FLAG_SIGNED = 1u << 3u; ///< Argument expression is signed.
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_KIND_VALUE = 0u; ///< Value argument kind.
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_KIND_IDENT = 1u; ///< Identifier argument kind.
 constant constexpr uint GPGA_SCHED_VM_SERVICE_ARG_KIND_STRING = 2u; ///< String argument kind.
@@ -377,5 +379,58 @@ constant uint gpga_proc_parent[(GPGA_SCHED_PROC_COUNT > 0u) ? \
 #define GPGA_SCHED_DEFINE_PROC_JOIN_TAG(...) \
 constant uint gpga_proc_join_tag[(GPGA_SCHED_PROC_COUNT > 0u) ? \
     GPGA_SCHED_PROC_COUNT : 1u] = { __VA_ARGS__ };
+
+#if defined(__METAL_VERSION__)
+/**
+ * @brief Dirty-tracked NBA shadow element of an array (scheduler kernels).
+ *
+ * Array NBAs write a shadow copy that the NBA region commits. Instead of
+ * copying and comparing the whole array every delta, a per-instance bitmap
+ * marks the elements an NBA touched in this delta. The first touch copies
+ * the element's current value into the shadow (so a part-select NBA merges
+ * into the right value) and sets the bit; the commit visits set bits only.
+ *
+ * @param shadow Shadow plane returned by reference (val or xz).
+ * @param cur Current-value plane matching @p shadow.
+ * @param shadow2 Other shadow plane (xz or val), copied on first touch.
+ * @param cur2 Current-value plane matching @p shadow2.
+ * @param bm This shadow's bitmap words for the instance.
+ * @param base First element of the instance (gid * n).
+ * @param i Element index, already bounds-checked by the caller.
+ * @param n Elements per instance.
+ */
+template <typename T>
+inline device T& gpga_nba_touch4(device T* shadow, device const T* cur,
+                                 device T* shadow2, device const T* cur2,
+                                 device uint* bm, uint base, uint i, uint n) {
+  if (i >= n) {
+    return shadow[base];
+  }
+  const uint w = i >> 5u;
+  const uint b = 1u << (i & 31u);
+  if ((bm[w] & b) == 0u) {
+    bm[w] |= b;
+    shadow[base + i] = cur[base + i];
+    shadow2[base + i] = cur2[base + i];
+  }
+  return shadow[base + i];
+}
+
+/** @brief Two-state variant of gpga_nba_touch4 (value plane only). */
+template <typename T>
+inline device T& gpga_nba_touch2(device T* shadow, device const T* cur,
+                                 device uint* bm, uint base, uint i, uint n) {
+  if (i >= n) {
+    return shadow[base];
+  }
+  const uint w = i >> 5u;
+  const uint b = 1u << (i & 31u);
+  if ((bm[w] & b) == 0u) {
+    bm[w] |= b;
+    shadow[base + i] = cur[base + i];
+  }
+  return shadow[base + i];
+}
+#endif  // __METAL_VERSION__
 
 #endif  // GPGA_SCHED_H

@@ -4581,6 +4581,13 @@ bool BuildBufferSpecs(const ModuleInfo& module, const MetalKernel& kernel,
       specs->push_back(spec);
       continue;
     }
+    if (name == "nbb_state") {
+      // Delta-start base copy of nb_state (same packed layout); the NBA
+      // commit merges only elements whose nb_state shadow differs from it.
+      spec.length = packed_state_bytes();
+      specs->push_back(spec);
+      continue;
+    }
     if (name == "params") {
       spec.length = sizeof(GpgaParams);
       specs->push_back(spec);

@@ -82,6 +82,7 @@ struct ServiceStringTable {
 /// Decoded service argument payload.
 struct ServiceArgView {
   ServiceArgKind kind = ServiceArgKind::kValue; ///< Argument kind.
+  bool is_signed = false; ///< Expression is signed (affects %d).
   uint32_t width = 0; ///< Argument bit width.
   uint64_t value = 0; ///< Scalar value payload.
   uint64_t xz = 0; ///< X/Z mask for scalar payload.

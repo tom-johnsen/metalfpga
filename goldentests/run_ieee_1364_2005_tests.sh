@@ -61,7 +61,26 @@ FALLBACK_CAPTURED_PATH=""
 RUN_SKIP_TESTS=(
     "test_09_09_02_1"
     "test_09_09_02_2"
+    # No $finish and a perpetual time loop: these never end (Icarus does not
+    # finish them either). They used to "pass" only because the run stopped
+    # after the first dispatch.
+    "test_07_14_01_2"
+    "test_09_01_00_1"
+    "test_09_02_02_1"
+    "test_09_06_00_3"
+    "test_10_02_02_2"
+    "test_10_03_00_6"
+    "test_17_01_01_5_1"  # `always #15 $display` with no $finish
+    # Zero-delay loop at t=0 (`always begin #0 clk=1; #0 clk=0; end`, both
+    # specparams 0); Icarus rejects it: "always process does not have any
+    # delay. A runtime infinite loop will occur."
+    "test_16_02_03_1"
 )
+
+# Per-test wall-clock limit in seconds (needs `timeout` on PATH, e.g. from
+# coreutils); a test that hits it is reported as failed instead of hanging
+# the whole run. 0 disables it.
+TEST_TIMEOUT="${TEST_TIMEOUT:-300}"
 
 usage() {
     cat <<EOF
@@ -386,8 +405,15 @@ run_metalfpga() {
             exit_code="$(cat "${status_path}")"
         fi
     else
-        output=$(cd "$run_dir" && "${cmd[@]}" 2>&1)
+        local -a limit=()
+        if [[ "${TEST_TIMEOUT}" != "0" ]] && command -v timeout >/dev/null 2>&1; then
+            limit=(timeout "${TEST_TIMEOUT}")
+        fi
+        output=$(cd "$run_dir" && ${limit[@]+"${limit[@]}"} "${cmd[@]}" 2>&1)
         exit_code=$?
+        if [[ ${#limit[@]} -gt 0 && $exit_code -eq 124 ]]; then
+            output+=$'\n'"error: timed out after ${TEST_TIMEOUT}s (TEST_TIMEOUT)"
+        fi
     fi
     set -e
     echo "$output"
@@ -504,12 +530,12 @@ run_test() {
         fi
     fi
 
-    ((TOTAL++))
+    TOTAL=$(( TOTAL + 1 ))
 
     printf "[%3d] %-25s [%-8s] " "$TOTAL" "$test_name" "$test_type"
 
     if [[ "${RUN_MODE}" == "true" ]] && should_skip_run_test "$test_name"; then
-        ((SKIPPED++))
+        SKIPPED=$(( SKIPPED + 1 ))
         echo -e "${YELLOW}SKIP${NC} (infinite loop under --run)"
         {
             echo "=========================================="
@@ -655,11 +681,11 @@ run_test() {
         POSITIVE)
             if [[ $exit_code -eq 0 ]]; then
                 result="PASS"
-                ((PASSED++))
+                PASSED=$(( PASSED + 1 ))
                 echo -e "${GREEN}PASS${NC}${fallback_suffix}"
             else
                 result="FAIL"
-                ((FAILED++))
+                FAILED=$(( FAILED + 1 ))
                 FAILED_TESTS+=("$test_name [POSITIVE should pass, but failed]")
                 echo -e "${RED}FAIL${NC} (expected success, got error)"
                 [[ "${VERBOSE}" == "false" ]] && echo "$output" | head -5
@@ -668,11 +694,11 @@ run_test() {
         NEGATIVE)
             if [[ $exit_code -ne 0 ]]; then
                 result="PASS"
-                ((PASSED++))
+                PASSED=$(( PASSED + 1 ))
                 echo -e "${GREEN}PASS${NC} (correctly rejected)${fallback_suffix}"
             else
                 result="FAIL"
-                ((FAILED++))
+                FAILED=$(( FAILED + 1 ))
                 FAILED_TESTS+=("$test_name [NEGATIVE should fail, but passed]")
                 echo -e "${RED}FAIL${NC} (expected error, but succeeded)"
             fi
@@ -681,17 +707,17 @@ run_test() {
             # VARYING tests are informational
             if [[ $exit_code -eq 0 ]]; then
                 result="VARY-PASS"
-                ((PASSED++))
-                ((VARYING++))
+                PASSED=$(( PASSED + 1 ))
+                VARYING=$(( VARYING + 1 ))
                 echo -e "${YELLOW}VARY${NC} (implementation-defined, compiled OK)${fallback_suffix}"
             else
                 result="VARY-FAIL"
-                ((VARYING++))
+                VARYING=$(( VARYING + 1 ))
                 echo -e "${YELLOW}VARY${NC} (implementation-defined, failed)${fallback_suffix}"
             fi
             ;;
         *)
-            ((SKIPPED++))
+            SKIPPED=$(( SKIPPED + 1 ))
             echo -e "${YELLOW}SKIP${NC} (unknown test type)"
             ;;
     esac

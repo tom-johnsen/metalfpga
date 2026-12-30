@@ -212,6 +212,7 @@ constexpr uint32_t kSchedulerVmServiceFlagStop = 1u << 8u; ///< Stop request.
 constexpr uint32_t kSchedulerVmServiceArgFlagExpr = 1u << 0u; ///< Argument is expr.
 constexpr uint32_t kSchedulerVmServiceArgFlagTime = 1u << 1u; ///< Argument is time.
 constexpr uint32_t kSchedulerVmServiceArgFlagStime = 1u << 2u; ///< Argument is signed time.
+constexpr uint32_t kSchedulerVmServiceArgFlagSigned = 1u << 3u; ///< Argument expr is signed.
 constexpr uint32_t kSchedulerVmServiceRetAssignFlagFallback = 1u << 0u; ///< Use fallback path.
 
 /**
