@@ -3153,6 +3153,11 @@ bool CloneStatement(
                                        &msb)) {
           out->assign.lhs_msb = static_cast<int>(msb);
           out->assign.lhs_lsb = static_cast<int>(msb);
+        } else {
+          // One bit whose place is only known when it runs: x[bit +: 1].
+          out->assign.lhs_indexed_range = true;
+          out->assign.lhs_indexed_width = 1;
+          out->assign.lhs_lsb_expr = std::move(out->assign.lhs_msb_expr);
         }
       } else {
         if (!TryEvalConstExprWithParams(*out->assign.lhs_msb_expr, params,
@@ -8714,6 +8719,16 @@ bool Elaborate(const Program& program, const std::string& top_name,
     return false;
   }
 
+  // The scheduler keeps its notes on an array in two words, and the VM takes a
+  // size of one for a plain variable: an array of one gets a spare element.
+  for (auto& net : flat.nets) {
+    if (net.array_size == 1) {
+      net.array_size = 2;
+      if (net.array_dims.size() == 1) {
+        net.array_dims.front().size = 2;
+      }
+    }
+  }
   DelayLowering(&flat).Run();
   HeldValues(&flat).Run();
 
