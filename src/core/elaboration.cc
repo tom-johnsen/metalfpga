@@ -3007,6 +3007,7 @@ bool CloneStatement(
   out->kind = statement.kind;
   out->block_label = statement.block_label;
   out->is_procedural = statement.is_procedural;
+  out->holds_value = statement.holds_value;
   if (statement.kind == StatementKind::kAssign ||
       statement.kind == StatementKind::kForce ||
       statement.kind == StatementKind::kRelease) {
@@ -7829,6 +7830,136 @@ class DelayLowering {
   std::vector<Net> nets_;
 };
 
+/// "{a, b} = {b, a}" and "a = @(posedge clk) b" read their right side before
+/// they write or wait. Where that can make a difference the value goes through
+/// a register of its own first.
+class HeldValues {
+ public:
+  explicit HeldValues(Module* flat) : flat_(flat) {}
+
+  void Run() {
+    for (auto& block : flat_->always_blocks) {
+      Visit(&block.statements);
+    }
+    for (auto& task : flat_->tasks) {
+      Visit(&task.body);
+    }
+    for (auto& net : nets_) {
+      flat_->nets.push_back(std::move(net));
+    }
+  }
+
+ private:
+  static std::vector<std::vector<Statement>*> Bodies(Statement* stmt) {
+    return {&stmt->for_body,     &stmt->while_body,    &stmt->repeat_body,
+            &stmt->delay_body,   &stmt->event_body,    &stmt->wait_body,
+            &stmt->forever_body, &stmt->fork_branches, &stmt->then_branch,
+            &stmt->else_branch,  &stmt->block,         &stmt->default_branch};
+  }
+
+  static void Assigns(Statement* stmt, std::vector<SequentialAssign*>* out) {
+    if (stmt->kind == StatementKind::kAssign) {
+      out->push_back(&stmt->assign);
+    }
+    for (auto* body : Bodies(stmt)) {
+      for (auto& inner : *body) {
+        Assigns(&inner, out);
+      }
+    }
+  }
+
+  static bool Matters(const Statement& stmt, const Expr& value,
+                      const std::vector<SequentialAssign*>& assigns) {
+    if (stmt.kind != StatementKind::kBlock || ExprHasSystemCall(value)) {
+      return true;  // it waits, or asks something that may answer differently
+    }
+    if (assigns.front()->nonblocking) {
+      return false;
+    }
+    if (assigns.front()->delay) {
+      return true;
+    }
+    std::unordered_set<std::string> read;
+    CollectIdentifiers(value, &read);
+    for (const auto* assign : assigns) {
+      if (read.count(assign->lhs) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void Visit(std::vector<Statement>* statements) {
+    for (auto& stmt : *statements) {
+      if (stmt.holds_value) {
+        stmt.holds_value = false;
+        Hold(&stmt);
+      }
+      for (auto& item : stmt.case_items) {
+        Visit(&item.body);
+      }
+      for (auto* body : Bodies(&stmt)) {
+        Visit(body);
+      }
+    }
+  }
+
+  void Hold(Statement* stmt) {
+    std::vector<SequentialAssign*> assigns;
+    Assigns(stmt, &assigns);
+    if (assigns.empty() || !assigns.front()->rhs) {
+      return;
+    }
+    // The parts of a concatenation are slices of one value, as wide as all.
+    Expr& first = *assigns.front()->rhs;
+    const bool sliced = first.kind == ExprKind::kSelect && first.base &&
+                        first.base->kind == ExprKind::kUnary &&
+                        first.base->unary_op == 'K';
+    const Expr& value = sliced ? *first.base->operand : first;
+    if (!Matters(*stmt, value, assigns)) {
+      return;
+    }
+    Net net;
+    net.name = "__gpga_held" + std::to_string(nets_.size());
+    net.type = NetType::kReg;
+    if (sliced) {
+      net.width = first.base->number_width;
+    } else {
+      const SequentialAssign& assign = *assigns.front();
+      net.is_real = SignalIsReal(*flat_, assign.lhs);
+      net.width = net.is_real ? 64 : SignalWidth(*flat_, assign.lhs);
+    }
+    Statement keep;
+    keep.kind = StatementKind::kAssign;
+    keep.assign.lhs = net.name;
+    keep.assign.rhs = gpga::CloneExpr(value);
+    keep.assign.nonblocking = false;
+    if (stmt->kind == StatementKind::kBlock && assigns.front()->delay &&
+        !assigns.front()->nonblocking) {
+      keep.assign.delay = std::move(assigns.front()->delay);
+      for (auto* assign : assigns) {
+        assign->delay = nullptr;
+      }
+    }
+    for (auto* assign : assigns) {
+      if (sliced && assign->rhs->base) {
+        assign->rhs->base = MakeIdentifierExpr(net.name);
+      } else {
+        assign->rhs = MakeIdentifierExpr(net.name);
+      }
+    }
+    nets_.push_back(std::move(net));
+    Statement both;
+    both.kind = StatementKind::kBlock;
+    both.block.push_back(std::move(keep));
+    both.block.push_back(std::move(*stmt));
+    *stmt = std::move(both);
+  }
+
+  Module* flat_;
+  std::vector<Net> nets_;
+};
+
 /// Gives every operator the width and sign that its context asks for (IEEE
 /// 1364-2005, 5.4 and 5.5). The generators work an operator out at the width of
 /// its widest operand; where the target of an assignment, the other side of a
@@ -8433,6 +8564,7 @@ bool Elaborate(const Program& program, const std::string& top_name,
   }
 
   DelayLowering(&flat).Run();
+  HeldValues(&flat).Run();
 
   if (!ValidateSwitches(flat, diagnostics)) {
     return false;

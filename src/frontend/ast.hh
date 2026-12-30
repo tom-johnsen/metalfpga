@@ -381,6 +381,9 @@ struct Statement {
   CaseKind case_kind = CaseKind::kCase; ///< Case variant.
   SequentialAssign assign; ///< Assignment payload.
   bool is_procedural = false; ///< True for procedural assignments.
+  /// The assigns inside belong together: what they assign is read once, before
+  /// anything is written or waited for. Elaboration resolves it.
+  bool holds_value = false;
   std::string for_init_lhs; ///< LHS for for-loop init.
   std::unique_ptr<Expr> for_init_rhs; ///< RHS for for-loop init.
   std::unique_ptr<Expr> for_condition; ///< For-loop condition.

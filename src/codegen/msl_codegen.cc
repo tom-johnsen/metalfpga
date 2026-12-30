@@ -11330,6 +11330,10 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
           for (const auto& inner : stmt.event_body) {
             CollectReadSignals(inner, &signals);
           }
+          // A value on its way from one assignment to the next wakes nobody.
+          for (auto it = signals.begin(); it != signals.end();) {
+            it = it->rfind("__gpga_held", 0) == 0 ? signals.erase(it) : std::next(it);
+          }
           info.star_signals.assign(signals.begin(), signals.end());
           std::sort(info.star_signals.begin(), info.star_signals.end());
           info.star_offset = edge_star_count;
@@ -20087,6 +20091,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 std::unordered_set<std::string> signals;
                 for (const auto& inner : stmt.event_body) {
                   CollectReadSignals(inner, &signals);
+                }
+                // A value on its way from one assignment to the next wakes nobody.
+                for (auto it = signals.begin(); it != signals.end();) {
+                  it = it->rfind("__gpga_held", 0) == 0 ? signals.erase(it) : std::next(it);
                 }
                 info.star_signals.assign(signals.begin(), signals.end());
                 std::sort(info.star_signals.begin(), info.star_signals.end());
@@ -37316,6 +37324,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               std::unordered_set<std::string> signals;
               for (const auto& inner : stmt.event_body) {
                 CollectReadSignals(inner, &signals);
+              }
+              // A value on its way from one assignment to the next wakes nobody.
+              for (auto it = signals.begin(); it != signals.end();) {
+                it = it->rfind("__gpga_held", 0) == 0 ? signals.erase(it) : std::next(it);
               }
               info.star_signals.assign(signals.begin(), signals.end());
               std::sort(info.star_signals.begin(), info.star_signals.end());

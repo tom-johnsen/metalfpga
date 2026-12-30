@@ -8451,6 +8451,7 @@ class Parser {
     out_statement->kind = statement.kind;
     out_statement->block_label = statement.block_label;
     out_statement->is_procedural = statement.is_procedural;
+    out_statement->holds_value = statement.holds_value;
     if (statement.kind == StatementKind::kAssign ||
         statement.kind == StatementKind::kForce ||
         statement.kind == StatementKind::kRelease) {
@@ -11582,8 +11583,10 @@ class Parser {
           repeat_stmt.kind = StatementKind::kRepeat;
           repeat_stmt.repeat_count = std::move(repeat_expr);
           repeat_stmt.repeat_body.push_back(std::move(event_stmt));
+          repeat_stmt.holds_value = true;
           *out_statement = std::move(repeat_stmt);
         } else {
+          event_stmt.holds_value = true;
           *out_statement = std::move(event_stmt);
         }
         return true;
@@ -11593,8 +11596,10 @@ class Parser {
         repeat_stmt.kind = StatementKind::kRepeat;
         repeat_stmt.repeat_count = std::move(repeat_expr);
         repeat_stmt.repeat_body.push_back(std::move(block));
+        repeat_stmt.holds_value = true;
         *out_statement = std::move(repeat_stmt);
       } else {
+        block.holds_value = true;
         *out_statement = std::move(block);
       }
       return true;
@@ -11625,8 +11630,10 @@ class Parser {
         repeat_stmt.kind = StatementKind::kRepeat;
         repeat_stmt.repeat_count = std::move(repeat_expr);
         repeat_stmt.repeat_body.push_back(std::move(event_stmt));
+        repeat_stmt.holds_value = true;
         *out_statement = std::move(repeat_stmt);
       } else {
+        event_stmt.holds_value = true;
         *out_statement = std::move(event_stmt);
       }
       return true;
