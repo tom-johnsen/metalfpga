@@ -1952,6 +1952,10 @@ struct FileTable {
       {kFile + 2u, {stderr, ""}},
       {1u, {stdout, ""}}};
 
+  /// What a process has written with $swrite and not yet read back.
+  static constexpr uint32_t kText = 0xFFFFFFFFu;
+  std::unordered_map<uint64_t, std::string> texts;
+
   uint32_t Open(const std::string& path, const std::string* mode) {
     uint32_t handle = 0u;
     if (mode) {
@@ -3035,6 +3039,55 @@ std::vector<FormatSpec> ParseFormatSpecs(const std::string& format) {
     }
   }
   return specs;
+}
+
+/// "1x0z" for %b, %o, %h or %d: values and unknown bits. False without x or z.
+bool ParseUnknownDigits(const std::string& token, char spec, uint32_t width,
+                        std::vector<uint64_t>* val,
+                        std::vector<uint64_t>* unknown) {
+  static const std::string kUnknown = "xXzZ?";
+  const uint32_t step = spec == 'b'                    ? 1u
+                        : spec == 'o'                  ? 3u
+                        : spec == 'h' || spec == 'x' ? 4u
+                        : spec == 'd'                  ? width
+                                                       : 0u;
+  if (step == 0u || token.find_first_of(kUnknown) == std::string::npos) {
+    return false;
+  }
+  val->assign((width + 63u) / 64u, 0u);
+  unknown->assign(val->size(), 0u);
+  auto set = [&](uint32_t bit, bool one, bool open) {
+    if (bit < width) {
+      (*val)[bit / 64u] |= static_cast<uint64_t>(one) << (bit % 64u);
+      (*unknown)[bit / 64u] |= static_cast<uint64_t>(open) << (bit % 64u);
+    }
+  };
+  uint32_t at = 0;
+  char top = '0';
+  for (size_t i = token.size(); i-- > 0;) {
+    const char digit = token[i];
+    if (digit == '_') {
+      continue;
+    }
+    top = digit;
+    const bool open = kUnknown.find(digit) != std::string::npos;
+    const bool floats = open && digit != 'x' && digit != 'X';
+    const int number =
+        open ? 0
+             : std::isdigit(static_cast<unsigned char>(digit))
+                   ? digit - '0'
+                   : std::tolower(static_cast<unsigned char>(digit)) - 'a' + 10;
+    for (uint32_t bit = 0; bit < step; ++bit) {
+      set(at + bit, floats || (bit < 4u && ((number >> bit) & 1) != 0), open);
+    }
+    at += step;
+  }
+  if (kUnknown.find(top) != std::string::npos) {  // it goes on to the left
+    for (; at < width; ++at) {
+      set(at, top != 'x' && top != 'X', true);
+    }
+  }
+  return true;
 }
 
 /// $fscanf and $sscanf. `next` gives the next character or EOF, `back` puts the
@@ -6096,7 +6149,7 @@ bool HandleServiceRecords(
           break;
         }
         uint32_t fd = static_cast<uint32_t>(rec.args.front().value);
-        if (files->Handles(fd).empty()) {
+        if (fd != FileTable::kText && files->Handles(fd).empty()) {
           break;
         }
         std::vector<gpga::ServiceArgView> fmt_args;
@@ -6118,6 +6171,10 @@ bool HandleServiceRecords(
                                          four_state, &module, buffers, gid);
         if (rec.kind == gpga::ServiceKind::kFdisplay) {
           line += '\n';
+        }
+        if (fd == FileTable::kText) {
+          files->texts[(static_cast<uint64_t>(gid) << 32u) | rec.pid] = line;
+          break;
         }
         files->Write(fd, line);
         for (const uint32_t handle : files->Handles(fd)) {
@@ -6488,6 +6545,22 @@ bool HandleServiceRecords(
         } else if (!rec.args.empty()) {
           input = resolve_string_or_ident(rec.args[0]);
         }
+        if (from_file && rec.args.size() > 1 &&
+            rec.args[0].kind == gpga::ServiceArgKind::kValue &&
+            static_cast<uint32_t>(rec.args[0].value) == FileTable::kText) {
+          std::string& text =
+              files->texts[(static_cast<uint64_t>(gid) << 32u) | rec.pid];
+          for (size_t i = 1; i < rec.args.size(); ++i) {
+            if (rec.args[i].kind == gpga::ServiceArgKind::kIdent) {
+              const std::vector<uint64_t> zeros(
+                  (rec.args[i].width + 63u) / 64u, 0ull);
+              write_output_arg(rec.args[i], 0u, text, &zeros);
+            }
+          }
+          text.clear();
+          resume_if_waiting(rec, record_index, 1u);
+          break;
+        }
         if (rec.args.size() < 2 || (from_file && !file)) {
           resume_if_waiting(rec, record_index, from_file ? 0xFFFFFFFFull : 0u);
           break;
@@ -6554,7 +6627,21 @@ bool HandleServiceRecords(
                 target_width = 64u;
               }
               std::vector<uint64_t> words;
+              std::vector<uint64_t> unknown;
               std::string str_value;
+              if (ParseUnknownDigits(token, spec, target_width, &words,
+                                     &unknown)) {
+                if (!four_state) {
+                  for (size_t i = 0; i < words.size(); ++i) {
+                    words[i] &= ~unknown[i];
+                  }
+                }
+                write_output_arg(rec.args[arg_index], words[0], "",
+                                 target_width > 64u ? &words : nullptr,
+                                 four_state ? &unknown : nullptr);
+                ++arg_index;
+                return true;
+              }
               if (!ParseTokenWords(token, spec, target_width, &words,
                                    &str_value)) {
                 return false;
@@ -8838,8 +8925,9 @@ bool ExprSigned(const gpga::Expr& expr, const gpga::Module& module) {
           expr.else_expr ? ExprSigned(*expr.else_expr, module) : false;
       return t_signed && e_signed;
     }
-    case gpga::ExprKind::kSelect:
     case gpga::ExprKind::kIndex:
+      return gpga::IsSignedElement(expr, module);
+    case gpga::ExprKind::kSelect:
     case gpga::ExprKind::kConcat:
       return false;
     case gpga::ExprKind::kCall:
@@ -10264,10 +10352,7 @@ int RunCompiler(int argc, char** argv) {
     }
   }
 
-  if (!gpga::LowerProgram(&program, lower_options, &diagnostics)) {
-    diagnostics.RenderTo(std::cerr);
-    return 1;
-  }
+  gpga::LowerProgram(&program, lower_options);
 
   gpga::ElaboratedDesign design;
   bool elaborated = false;

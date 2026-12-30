@@ -96,6 +96,7 @@ struct Switch {
   Strength strength0 = Strength::kStrong; ///< Strength for driving 0.
   Strength strength1 = Strength::kStrong; ///< Strength for driving 1.
   bool has_strength = false; ///< True when strengths are specified.
+  bool is_resistive = false; ///< What passes gets weaker.
 };
 
 /// Packed or unpacked array dimension.
@@ -279,6 +280,9 @@ struct SequentialAssign {
   bool lhs_indexed_range = false; ///< True for indexed part-select.
   bool lhs_indexed_desc = false; ///< True if indexed range is descending.
   int lhs_indexed_width = 0; ///< Width for indexed part-select.
+  /// Bits of an array element that a delayed write is for; lhs_index then counts
+  /// bits through the whole array.
+  int lhs_part_width = 0;
   int lhs_msb = 0; ///< Constant MSB for range.
   int lhs_lsb = 0; ///< Constant LSB for range.
   std::unique_ptr<Expr> lhs_msb_expr; ///< MSB expression for range.
@@ -606,6 +610,7 @@ struct Module {
   std::unordered_map<std::string, std::string> local_paths;
   UnconnectedDrive unconnected_drive = UnconnectedDrive::kNone; ///< Unconnected drive mode.
   bool is_instantiated = false; ///< Only instances with their own parameters exist.
+  std::vector<std::string> faults; ///< Found while lowering; told if it is used.
   /// Parses the source of the module once more, with other parameters: they
   /// decide about generate blocks, and widths are worked out while parsing.
   std::function<bool(
@@ -649,6 +654,10 @@ std::unique_ptr<Expr> CloneExpr(const Expr& expr);
 bool EvalConstExpr(const Expr& expr,
                    const std::unordered_map<std::string, int64_t>& params,
                    int64_t* out_value, std::string* error);
+/// True once every operator has the width that its context gives it. Before
+/// that, "-4'd1" is worked out in 32 bits, as wide as it is mostly used.
+extern bool g_expressions_are_sized;
+
 /**
  * @brief Evaluate a constant expression to a 4-state value.
  *
@@ -661,5 +670,8 @@ bool EvalConstExpr(const Expr& expr,
 bool EvalConstExpr4State(const Expr& expr,
                          const std::unordered_map<std::string, int64_t>& params,
                          FourStateValue* out_value, std::string* error);
+
+/// An element of an array of signed numbers; a bit of a number has no sign.
+bool IsSignedElement(const Expr& expr, const Module& module);
 
 }  // namespace gpga

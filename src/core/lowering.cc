@@ -1086,86 +1086,62 @@ class Follows {
   std::vector<AlwaysBlock> added_;
 };
 
-/// "fork : f ... join" with "disable f;": that ends every branch of it.
-class ForkNames {
- public:
-  explicit ForkNames(Module* module) : module_(module) {}
-
-  void Run() {
-    for (auto& block : module_->always_blocks) {
-      Name(&block.statements);
-    }
-    for (auto& task : module_->tasks) {
-      Name(&task.body);
-    }
-    if (branches_.empty()) {
+/// "@* a = b;" inside of a process waits for b: the signals by their names.
+void SpellOutEvents(Module* module) {
+  std::unordered_map<std::string, bool> arrays;
+  for (const auto& port : module->ports) {
+    arrays.emplace(port.name, false);
+  }
+  for (const auto& net : module->nets) {
+    arrays[net.name] = net.array_size > 0 || !net.array_dims.empty();
+  }
+  auto spell = [&](Statement* stmt) {
+    if (stmt->kind != StatementKind::kEventControl || stmt->event_expr ||
+        !stmt->event_items.empty()) {
       return;
     }
-    for (auto& block : module_->always_blocks) {
-      End(&block.statements, "");
-    }
-    for (auto& task : module_->tasks) {
-      End(&task.body, "");
-    }
-  }
-
- private:
-  void Name(std::vector<Statement>* statements) {
-    ForEachStatement(statements, [&](Statement* stmt) {
-      if (stmt->kind != StatementKind::kFork || stmt->block_label.empty()) {
-        return;
-      }
-      for (size_t i = 0; i < stmt->fork_branches.size(); ++i) {
-        const std::string label =
-            stmt->block_label + "__fork" + std::to_string(i);
-        std::vector<Statement> one;
-        one.push_back(std::move(stmt->fork_branches[i]));
-        stmt->fork_branches[i] = Block(std::move(one), label);
-        branches_[stmt->block_label].push_back(label);
+    std::unordered_set<std::string> known;
+    ForEachStatement(&stmt->event_body, [&](Statement* inner) {
+      for (auto* slot : Slots(inner)) {
+        ForEachExpr(slot, [&](ExprPtr* expr) {
+          const Expr* base = expr->get();
+          while (base->kind == ExprKind::kIndex && base->base) {
+            base = base->base.get();
+          }
+          if (base->kind != ExprKind::kIdentifier) {
+            return;
+          }
+          auto it = arrays.find(base->ident);
+          const bool path = base->ident.find('.') != std::string::npos;
+          if ((it == arrays.end() && !path) ||
+              (it != arrays.end() &&
+               it->second != ((*expr)->kind == ExprKind::kIndex)) ||
+              (!(it != arrays.end() && it->second) &&
+               !known.insert(base->ident).second)) {
+            return;
+          }
+          EventItem item;
+          item.expr = CloneExpr(**expr);
+          stmt->event_items.push_back(std::move(item));
+        });
       }
     });
-  }
-
-  void End(std::vector<Statement>* statements, const std::string& inside) {
-    for (auto& stmt : *statements) {
-      if (stmt.kind == StatementKind::kDisable) {
-        auto it = branches_.find(stmt.disable_target);
-        if (it == branches_.end()) {
-          continue;
-        }
-        std::vector<Statement> all;
-        for (int own = 0; own < 2; ++own) {  // the own branch ends last
-          for (const auto& label : it->second) {
-            if ((label == inside) == (own == 1)) {
-              Statement end;
-              end.kind = StatementKind::kDisable;
-              end.disable_target = label;
-              all.push_back(std::move(end));
-            }
-          }
-        }
-        stmt = Block(std::move(all));
-        continue;
-      }
-      for (auto* body : Bodies(&stmt)) {
-        if (body == &stmt.fork_branches) {
-          for (auto& branch : *body) {
-            End(&branch.block, branch.block_label.empty() ? inside
-                                                         : branch.block_label);
-          }
-        } else {
-          End(body, inside);
-        }
-      }
+    if (stmt->event_items.size() == 1) {
+      stmt->event_expr = std::move(stmt->event_items.front().expr);
+      stmt->event_items.clear();
     }
+  };
+  for (auto& block : module->always_blocks) {
+    ForEachStatement(&block.statements, spell);
   }
+  for (auto& task : module->tasks) {
+    ForEachStatement(&task.body, spell);
+  }
+}
 
-  Module* module_;
-  std::unordered_map<std::string, std::vector<std::string>> branches_;
-};
-
-/// "disable b;" from another process ends b only while b runs, and a task that
-/// is called at two places is two blocks.
+/// "disable b;" from another process ends b only while b runs, a task that is
+/// called at two places is two blocks, and the branches of a fork inside of b
+/// are processes that end with it.
 class Aborts {
  public:
   explicit Aborts(Module* module) : module_(module) {}
@@ -1194,25 +1170,41 @@ class Aborts {
   struct Place {
     std::string label;
     std::string running;
-    std::vector<std::string> inner;
+    std::vector<std::string> inner;     ///< Marks of the places inside of it.
+    std::vector<std::string> branches;  ///< Processes that begin inside of it.
   };
+
+  /// A block around a statement; a branch of a fork is one too.
+  struct Around {
+    std::string label;
+    bool branch = false;
+  };
+
+  Place* Find(const std::string& label) {
+    for (auto& known : places_) {
+      for (auto& place : known.second) {
+        if (place.label == label) {
+          return &place;
+        }
+      }
+    }
+    return nullptr;
+  }
 
   void Mark(std::vector<Statement>* statements,
             const std::unordered_set<std::string>& targets,
-            std::vector<std::string> outer) {
+            const std::vector<std::string>& outer) {
     for (auto& stmt : *statements) {
-      if (stmt.kind == StatementKind::kFork) {
-        // The label of a branch itself names the process that it is.
-        for (auto& branch : stmt.fork_branches) {
-          for (auto* body : Bodies(&branch)) {
-            Mark(body, targets, {});
-          }
-        }
-        continue;
-      }
       std::vector<std::string> around = outer;
-      const bool marked = stmt.kind == StatementKind::kBlock &&
+      const bool marked = (stmt.kind == StatementKind::kBlock ||
+                           stmt.kind == StatementKind::kFork) &&
                           targets.count(stmt.block_label) > 0;
+      if (marked && stmt.kind == StatementKind::kFork) {
+        const std::string label = std::exchange(stmt.block_label, "");
+        std::vector<Statement> one;
+        one.push_back(std::move(stmt));
+        stmt = Block(std::move(one), label);
+      }
       if (marked) {
         Place place;
         place.label = stmt.block_label + "__" + std::to_string(count_);
@@ -1222,33 +1214,75 @@ class Aborts {
         net.name = place.running;
         module_->nets.push_back(std::move(net));
         for (const auto& label : around) {
-          for (auto& known : places_) {
-            for (auto& each : known.second) {
-              if (each.label == label) {
-                each.inner.push_back(place.running);
-              }
-            }
-          }
+          Find(label)->inner.push_back(place.running);
         }
         around.push_back(place.label);
         places_[stmt.block_label].push_back(place);
         stmt.block_label = place.label;
-        stmt.block.insert(stmt.block.begin(),
-                          AssignTo(place.running, Number(1)));
-        for (auto* body : Bodies(&stmt)) {
-          Mark(body, targets, around);
+      }
+      if (stmt.kind == StatementKind::kFork && !around.empty()) {
+        for (auto& branch : stmt.fork_branches) {
+          const std::string name =
+              "__gpga_branch_" + std::to_string(count_++);
+          std::vector<Statement> one;
+          one.push_back(std::move(branch));
+          branch = Block(std::move(one), name);
+          for (const auto& label : around) {
+            Find(label)->branches.push_back(name);
+          }
         }
-        stmt.block.push_back(AssignTo(place.running, Number(0)));
-        continue;
       }
       for (auto* body : Bodies(&stmt)) {
         Mark(body, targets, around);
       }
+      if (marked) {
+        const std::string running = Find(stmt.block_label)->running;
+        stmt.block.insert(stmt.block.begin(), AssignTo(running, Number(1)));
+        stmt.block.push_back(AssignTo(running, Number(0)));
+      }
     }
   }
 
+  static Statement Disable(const std::string& label) {
+    Statement end;
+    end.kind = StatementKind::kDisable;
+    end.disable_target = label;
+    return end;
+  }
+
+  /// What ends `place` for a statement inside of `around`.
+  std::vector<Statement> EndOf(const Place& place,
+                               const std::vector<Around>& around) {
+    std::vector<Statement> all;
+    all.push_back(AssignTo(place.running, Number(0)));
+    for (const auto& inner : place.inner) {
+      all.push_back(AssignTo(inner, Number(0)));
+    }
+    std::vector<std::string> own;  // the branches that this statement is in
+    bool inside = false;
+    for (const auto& each : around) {
+      if (inside && each.branch) {
+        own.push_back(each.label);
+      }
+      inside = inside || each.label == place.label;
+    }
+    for (const auto& branch : place.branches) {
+      if (std::count(own.begin(), own.end(), branch) == 0) {
+        all.push_back(Disable(branch));
+      }
+    }
+    for (size_t i = 0; i + 1 < own.size(); ++i) {
+      all.push_back(Disable(own[i]));
+    }
+    all.push_back(Disable(place.label));
+    if (!own.empty()) {
+      all.push_back(Disable(own.back()));
+    }
+    return all;
+  }
+
   void Change(std::vector<Statement>* statements,
-              std::vector<std::string> around) {
+              const std::vector<Around>& around) {
     for (auto& stmt : *statements) {
       if (stmt.kind == StatementKind::kDisable) {
         auto it = places_.find(stmt.disable_target);
@@ -1256,30 +1290,35 @@ class Aborts {
           continue;
         }
         std::vector<Statement> all;
+        std::vector<Statement> last;  // what ends this statement as well
         for (const auto& place : it->second) {
-          Statement end;
-          end.kind = StatementKind::kDisable;
-          end.disable_target = place.label;
-          if (std::count(around.begin(), around.end(), place.label) > 0) {
-            all.push_back(std::move(end));  // out of a fork
+          std::vector<Statement> end = EndOf(place, around);
+          const bool inside =
+              std::any_of(around.begin(), around.end(), [&](const Around& each) {
+                return each.label == place.label;
+              });
+          if (inside) {
+            for (auto& each : end) {
+              last.push_back(std::move(each));
+            }
             continue;
           }
           Statement choose;
           choose.kind = StatementKind::kIf;
           choose.condition = Binary('C', Name(place.running), Number(1));
-          choose.then_branch.push_back(AssignTo(place.running, Number(0)));
-          for (const auto& inner : place.inner) {
-            choose.then_branch.push_back(AssignTo(inner, Number(0)));
-          }
-          choose.then_branch.push_back(std::move(end));
+          choose.then_branch = std::move(end);
           all.push_back(std::move(choose));
+        }
+        for (auto& each : last) {
+          all.push_back(std::move(each));
         }
         stmt = Block(std::move(all));
         continue;
       }
-      std::vector<std::string> inner = around;
+      std::vector<Around> inner = around;
       if (stmt.kind == StatementKind::kBlock && !stmt.block_label.empty()) {
-        inner.push_back(stmt.block_label);
+        inner.push_back(
+            {stmt.block_label, stmt.block_label.rfind("__gpga_branch_", 0) == 0});
       }
       for (auto* body : Bodies(&stmt)) {
         Change(body, inner);
@@ -1297,12 +1336,11 @@ class Aborts {
 
 class Calls {
  public:
-  Calls(Program* program, Module* module, const LowerOptions& options,
-        Diagnostics* diagnostics)
+  Calls(Program* program, Module* module, const LowerOptions& options)
       : program_(program), module_(module), options_(options),
-        diagnostics_(diagnostics), values_(DefaultParameters(*module)) {}
+        values_(DefaultParameters(*module)) {}
 
-  bool Run() {
+  void Run() {
     UseLocalPaths();
     TakeFunctions();
     WatchEvents();
@@ -1334,7 +1372,6 @@ class Calls {
       }
     }
     module_->tasks.clear();
-    return good_;
   }
 
  private:
@@ -1365,33 +1402,47 @@ class Calls {
     std::string rest = name;
     prefix->clear();
     while (where) {
+      // "gen.show" is the task show of the generate block gen.
+      const std::string plain = GenerateName(rest);
       for (const auto& task : where->tasks) {
-        if (task.name == rest) {
+        if (task.name == rest || task.name == plain) {
           *owner = where;
           return &task;
         }
       }
-      const size_t dot = rest.find('.');
-      if (dot == std::string::npos) {
-        return nullptr;
-      }
-      const std::string first = rest.substr(0, dot);
-      const Module* next = nullptr;
-      for (const auto& instance : where->instances) {
-        if (instance.name == first) {
-          next = FindModule(instance.module_name);
-        }
-      }
-      where = next;
-      *prefix += first + ".";
-      rest = rest.substr(dot + 1u);
+      where = Enter(where, &rest, prefix);
     }
     return nullptr;
   }
 
+  /// Goes from a module into the instance that `rest` begins with, and takes its
+  /// name off; `prefix` gets it. None if there is no such instance.
+  const Module* Enter(const Module* where, std::string* rest,
+                      std::string* prefix) const {
+    for (size_t dot = rest->find('.'); dot != std::string::npos;
+         dot = rest->find('.', dot + 1u)) {
+      const std::string name = GenerateName(rest->substr(0, dot));
+      for (const auto& instance : where->instances) {
+        if (instance.name == name) {
+          *prefix += name + ".";
+          rest->erase(0, dot + 1u);
+          return FindModule(instance.module_name);
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  /// Names of a generate block have "__" where the source has a point.
+  static std::string GenerateName(std::string name) {
+    for (size_t dot = 0; (dot = name.find('.', dot)) != std::string::npos;) {
+      name.replace(dot, 1, "__");
+    }
+    return name;
+  }
+
   void Fail(const std::string& message) {
-    good_ = false;
-    diagnostics_->Add(Severity::kError, message);
+    module_->faults.push_back(message);
   }
 
   // --- names
@@ -1411,20 +1462,9 @@ class Calls {
           *name = prefix + it->second;
           return;
         }
-        const size_t dot = rest.find('.');
-        if (dot == std::string::npos) {
-          return;
-        }
-        const Module* next = nullptr;
-        for (const auto& instance : where->instances) {
-          if (instance.name == rest.substr(0, dot)) {
-            next = FindModule(instance.module_name);
-          }
-        }
-        where = next;
-        prefix += rest.substr(0, dot + 1u);
-        rest = rest.substr(dot + 1u);
+        where = Enter(where, &rest, &prefix);
       }
+      WatchVariable(name);
     };
     ForEachSlot(module_, [&](ExprPtr* slot) {
       ForEachExpr(slot, [&](ExprPtr* expr) {
@@ -1446,6 +1486,42 @@ class Calls {
     for (auto& task : module_->tasks) {
       targets(&task.body);
     }
+  }
+
+  /// "f.x" outside of the function f: its variable x becomes a net that every
+  /// call of f uses, and f has to run.
+  void WatchVariable(std::string* name) {
+    const size_t dot = name->rfind('.');
+    const Function* func = FindFunction(name->substr(0, dot));
+    if (!func) {
+      return;
+    }
+    const std::string rest = name->substr(dot + 1u);
+    auto watch = [&](const auto& list) {
+      for (const auto& var : list) {
+        if (var.name != rest) {
+          continue;
+        }
+        std::string& net = watched_[*name];
+        if (net.empty()) {
+          net = NewNet(func->name + "_" + rest, var.width, var.is_signed,
+                       var.is_real, var.msb_expr, var.lsb_expr);
+          has_to_run_[func->name] = true;
+        }
+        *name = net;
+        return true;
+      }
+      return false;
+    };
+    if (!watch(func->args)) {
+      watch(func->locals);
+    }
+  }
+
+  std::string VariableOf(const Function& func, const std::string& name,
+                         const std::function<std::string()>& fresh) const {
+    auto it = watched_.find(func.name + "." + name);
+    return it != watched_.end() ? it->second : fresh();
   }
 
   /// "u.twice(3)": this module gets a function "u.twice" of its own, whose
@@ -1473,21 +1549,14 @@ class Calls {
       std::string rest = name;
       while (where) {
         for (const auto& func : where->functions) {
-          found = func.name == rest ? &func : found;
+          found = func.name == rest || func.name == GenerateName(rest)
+                      ? &func
+                      : found;
         }
-        const size_t dot = rest.find('.');
-        if (found || dot == std::string::npos) {
+        if (found) {
           break;
         }
-        const Module* inner = nullptr;
-        for (const auto& instance : where->instances) {
-          if (instance.name == rest.substr(0, dot)) {
-            inner = FindModule(instance.module_name);
-          }
-        }
-        where = inner;
-        prefix += rest.substr(0, dot + 1u);
-        rest = rest.substr(dot + 1u);
+        where = Enter(where, &rest, &prefix);
       }
       if (!found || !where) {
         continue;  // elaboration says that nobody knows it
@@ -1745,7 +1814,7 @@ class Calls {
         ForEachExpr(slot, [&](ExprPtr* expr) {
           if ((*expr)->kind == ExprKind::kCall) {
             const Function* callee = FindFunction((*expr)->ident);
-            runs = runs || IsHostFunction(**expr) ||
+            runs = runs || IsHostFunction(**expr) || IsRandom(**expr) ||
                    (callee && HasToRun(*callee));
           }
         });
@@ -1775,6 +1844,120 @@ class Calls {
     return expr.kind == ExprKind::kCall && names.count(expr.ident) > 0;
   }
 
+  static bool IsRandom(const Expr& expr) {
+    return expr.kind == ExprKind::kCall &&
+           (expr.ident == "$random" || expr.ident == "$urandom" ||
+            expr.ident == "$urandom_range");
+  }
+
+  /// The generator that the standard prints for $random (17.9.3): it takes the
+  /// seed one step on, and the number comes from its upper 23 bits.
+  ExprPtr NextRandom(const Expr& call, std::vector<Statement>* before) {
+    const bool range = call.ident == "$urandom_range";
+    ExprPtr seed;
+    if (!range && !call.call_args.empty() && call.call_args[0]) {
+      seed = CloneExpr(*call.call_args[0]);
+    } else {
+      Net shared;
+      shared.type = NetType::kReg;
+      shared.name = call.ident == "$random" ? kRandomSeed : kUrandomSeed;
+      shared.width = 32;
+      seed = Name(shared.name);
+      bool known = false;
+      for (const auto& net : module_->nets) {
+        known = known || net.name == shared.name;
+      }
+      if (!known) {
+        module_->nets.push_back(std::move(shared));
+      }
+    }
+    auto wide = [&](const char* what) {
+      return NewNet(what, 32, false, false, std::shared_ptr<Expr>(Number(31).release()),
+                    Zero());
+    };
+    auto word = [](uint32_t value) {
+      ExprPtr number = Number(0);
+      number->number = value;
+      number->value_bits = value;
+      number->has_width = true;
+      number->has_base = true;
+      number->number_width = 32;
+      number->is_signed = false;
+      return number;
+    };
+    const std::string s = wide("seed");
+    before->push_back(AssignTo(s, CloneExpr(*seed)));
+    ExprPtr first = std::make_unique<Expr>();
+    first->kind = ExprKind::kTernary;
+    first->condition = Binary('E', Name(s), word(0));
+    first->then_expr = word(259341593u);
+    first->else_expr = Name(s);
+    before->push_back(
+        AssignTo(s, Binary('+', Binary('*', word(69069u), std::move(first)),
+                           word(1u))));
+    Store(*seed, Name(s), before);
+    // (1.m * (1 + 2^-23) - 1) * 2^32 - 2^31, rounded down as doubles do it.
+    const std::string m = wide("mantissa");
+    before->push_back(AssignTo(m, Binary('r', Name(s), Number(9))));
+    ExprPtr exact = Binary(
+        'A', Binary('E', Binary('&', Name(m), word(16383u)), word(0)),
+        Binary('O', Binary('<', Name(m), word(1u << 21)),
+               Binary('A', Binary('G', Name(m), word(3u << 20)),
+                      Binary('<', Name(m), word(1u << 22)))));
+    ExprPtr one = std::make_unique<Expr>();
+    one->kind = ExprKind::kTernary;
+    one->condition = std::move(exact);
+    one->then_expr = word(1u);
+    one->else_expr = word(0);
+    const std::string drawn =
+        NewNet("random", 32, call.ident == "$random", false,
+               std::shared_ptr<Expr>(Number(31).release()), Zero());
+    const uint32_t offset = call.ident == "$random" ? 0x80000000u : 0u;
+    before->push_back(AssignTo(
+        drawn,
+        Binary('-',
+               Binary('+',
+                      Binary('+',
+                             Binary('l', Binary('+', Name(m), word(1u)),
+                                    Number(9)),
+                             Binary('r', Name(m), Number(14))),
+                      word(offset)),
+               std::move(one))));
+    if (!range) {
+      return Name(drawn);
+    }
+    const std::string low = wide("low");
+    const std::string high = wide("high");
+    auto bound = [&](size_t i) {
+      return i < call.call_args.size() && call.call_args[i]
+                 ? CloneExpr(*call.call_args[i])
+                 : word(0);
+    };
+    auto choose = [&](ExprPtr a, ExprPtr b) {
+      ExprPtr out = std::make_unique<Expr>();
+      out->kind = ExprKind::kTernary;
+      out->condition = Binary('<', CloneExpr(*a), CloneExpr(*b));
+      out->then_expr = std::move(a);
+      out->else_expr = std::move(b);
+      return out;
+    };
+    before->push_back(AssignTo(low, bound(0)));
+    before->push_back(AssignTo(high, bound(1)));
+    before->push_back(AssignTo(s, choose(Name(low), Name(high))));
+    before->push_back(AssignTo(
+        high, Binary('+', Binary('-', Binary('+', Name(low), Name(high)),
+                                 Binary('l', Name(s), Number(1))),
+                     word(1u))));  // how many numbers
+    ExprPtr all = std::make_unique<Expr>();
+    all->kind = ExprKind::kTernary;
+    all->condition = Binary('E', Name(high), word(0));
+    all->then_expr = Name(drawn);
+    all->else_expr =
+        Binary('+', Name(s), Binary('%', Name(drawn), Name(high)));
+    before->push_back(AssignTo(drawn, std::move(all)));
+    return Name(drawn);
+  }
+
   bool CallsRunning(const ExprPtr& slot) {
     if (!slot) {
       return false;
@@ -1782,7 +1965,8 @@ class Calls {
     bool found = false;
     ExprPtr copy = CloneExpr(*slot);
     ForEachExpr(&copy, [&](ExprPtr* expr) {
-      found = found || RunningCall(**expr) != nullptr || IsHostFunction(**expr);
+      found = found || RunningCall(**expr) != nullptr ||
+              IsHostFunction(**expr) || IsRandom(**expr);
     });
     return found;
   }
@@ -1795,6 +1979,25 @@ class Calls {
       }
       if (stmt.kind != StatementKind::kCase || !stmt.case_expr) {
         continue;
+      }
+      // One unsigned number makes all of them unsigned.
+      auto plain = [](const ExprPtr& expr) {
+        return expr && expr->kind == ExprKind::kNumber && expr->has_base &&
+               !expr->is_signed && !expr->is_real_literal;
+      };
+      bool no_signs = plain(stmt.case_expr);
+      for (const auto& item : stmt.case_items) {
+        for (const auto& label : item.labels) {
+          no_signs = no_signs || plain(label);
+        }
+      }
+      if (no_signs) {
+        stmt.case_expr = Unary('U', std::move(stmt.case_expr));
+        for (auto& item : stmt.case_items) {
+          for (auto& label : item.labels) {
+            label = Unary('U', std::move(label));
+          }
+        }
       }
       std::vector<Statement> rest = std::move(stmt.default_branch);
       for (size_t i = stmt.case_items.size(); i-- > 0;) {
@@ -1835,6 +2038,11 @@ class Calls {
         *expr = Name(result);
         return;
       }
+      if (IsRandom(**expr)) {
+        ExprPtr drawn = NextRandom(**expr, before);
+        *expr = std::move(drawn);
+        return;
+      }
       const Function* func = RunningCall(**expr);
       if (!func) {
         return;
@@ -1858,14 +2066,18 @@ class Calls {
       std::vector<Statement> body;
       for (size_t i = 0; i < func->args.size(); ++i) {
         const auto& arg = func->args[i];
-        names[arg.name] = NewNet(arg.name, arg.width, arg.is_signed,
-                                 arg.is_real, arg.msb_expr, arg.lsb_expr);
+        names[arg.name] = VariableOf(*func, arg.name, [&] {
+          return NewNet(arg.name, arg.width, arg.is_signed, arg.is_real,
+                        arg.msb_expr, arg.lsb_expr);
+        });
         body.push_back(AssignTo(names[arg.name],
                                 std::move((*expr)->call_args[i])));
       }
       for (const auto& var : func->locals) {
-        names[var.name] = NewNet(var.name, var.width, var.is_signed,
-                                 var.is_real, var.msb_expr, var.lsb_expr);
+        names[var.name] = VariableOf(*func, var.name, [&] {
+          return NewNet(var.name, var.width, var.is_signed, var.is_real,
+                        var.msb_expr, var.lsb_expr);
+        });
       }
       for (const auto& net : func->block_nets) {
         names[net] = CopyNet(*module_, net, "local");
@@ -1897,12 +2109,22 @@ class Calls {
     }
     std::vector<ExprPtr*> calls;
     ForEachExpr(slot, [&](ExprPtr* expr) {
-      if (RunningCall(**expr)) {
+      if (RunningCall(**expr) || IsRandom(**expr)) {
         calls.push_back(expr);
       }
     });
+    if (calls.empty()) {
+      return;  // elaboration has the words for files outside of processes
+    }
     ExprPtr* call = calls.back();  // the outermost
     const Function* func = RunningCall(**call);
+    Function drawing;
+    if (!func) {
+      drawing.name = "random";
+      drawing.width = 32;
+      drawing.is_signed = (*call)->ident == "$random";
+      func = &drawing;
+    }
     Net net;
     net.type = NetType::kReg;
     std::string plain = func->name;
@@ -1922,7 +2144,9 @@ class Calls {
         read.insert((*expr)->ident);
       }
     });
-    CollectReads(func->name, &read);
+    if (func != &drawing) {
+      CollectReads(func->name, &read);
+    }
     std::vector<Statement> body;
     body.push_back(AssignTo(net.name, std::move(*call)));
     *call = Name(net.name);
@@ -1978,6 +2202,11 @@ class Calls {
     own.insert(func->block_nets.begin(), func->block_nets.end());
     std::vector<Statement> body = CopyAll(func->body);
     ForEachStatement(&body, [&](Statement* stmt) {
+      if (stmt->kind == StatementKind::kAssign) {
+        own.insert(stmt->assign.lhs);  // what it writes does not start it again
+      }
+    });
+    ForEachStatement(&body, [&](Statement* stmt) {
       for (auto* slot : Slots(stmt)) {
         ForEachExpr(slot, [&](ExprPtr* expr) {
           if ((*expr)->kind == ExprKind::kIdentifier &&
@@ -2032,6 +2261,14 @@ class Calls {
     if (stmt.kind == StatementKind::kTaskCall && !stmt.task_name.empty() &&
         stmt.task_name[0] != '$') {
       CallTask(&stmt, out);
+      return;
+    }
+    if (stmt.kind == StatementKind::kTaskCall && stmt.task_args.size() > 0 &&
+        stmt.task_args[0] &&
+        (stmt.task_name == "$swrite" || stmt.task_name == "$swriteb" ||
+         stmt.task_name == "$swriteo" || stmt.task_name == "$swriteh" ||
+         stmt.task_name == "$sformat")) {
+      WriteText(&stmt, out);
       return;
     }
     if (stmt.kind == StatementKind::kFor) {
@@ -2102,15 +2339,61 @@ class Calls {
     if (stmt.kind == StatementKind::kAssign && !stmt.assign.nonblocking &&
         !stmt.assign.delay && stmt.assign.rhs &&
         IsHostFunction(*stmt.assign.rhs)) {
-      for (auto& arg : stmt.assign.rhs->call_args) {
+      Expr& call = *stmt.assign.rhs;
+      for (auto& arg : call.call_args) {
         if (arg) {
           Hoist(&arg, &before);
         }
+      }
+      if (call.ident == "$rewind") {  // the generators know the task alone
+        Statement rewind;
+        rewind.kind = StatementKind::kTaskCall;
+        rewind.task_name = "$rewind";
+        rewind.task_args = std::move(call.call_args);
+        before.push_back(std::move(rewind));
+        stmt.assign.rhs = Number(0);
+        for (auto& each : before) {
+          out->push_back(std::move(each));
+        }
+        out->push_back(std::move(stmt));
+        return;
+      }
+      // The host writes to variables; an element or a part gets its value from
+      // one. What the host reads (names, numbers) may be worked out before.
+      std::vector<Statement> after;
+      const bool scans = call.ident == "$fscanf" || call.ident == "$sscanf";
+      for (size_t i = 0; i < call.call_args.size(); ++i) {
+        ExprPtr& arg = call.call_args[i];
+        if (!arg || (arg->kind != ExprKind::kIndex &&
+                     arg->kind != ExprKind::kSelect &&
+                     arg->kind != ExprKind::kConcat)) {
+          continue;
+        }
+        const bool writes = (scans && i >= 2) ||
+                            (call.ident == "$fgets" && i == 0) ||
+                            (call.ident == "$value$plusargs" && i == 1);
+        if (!writes && (call.ident != "$fopen" && call.ident != "$sscanf")) {
+          continue;
+        }
+        ExprPtr top = arg->kind == ExprKind::kConcat
+                          ? CloneExpr(*Whole(*arg))
+                          : Binary('-', WidthOf(*arg), Number(1));
+        const std::string name =
+            NewNet("host", 1, false, false,
+                   std::shared_ptr<Expr>(top.release()), Zero());
+        before.push_back(AssignTo(name, CloneExpr(*arg)));
+        if (writes) {
+          Store(*arg, Name(name), &after);
+        }
+        arg = Name(name);
       }
       for (auto& first : before) {
         out->push_back(std::move(first));
       }
       out->push_back(std::move(stmt));
+      for (auto& each : after) {
+        out->push_back(std::move(each));
+      }
       return;
     }
     for (auto* slot : Slots(&stmt)) {
@@ -2154,6 +2437,47 @@ class Calls {
       out->push_back(std::move(first));
     }
     out->push_back(std::move(stmt));
+  }
+
+  /// "$swrite(s, ...)" writes to a file that is only a text at the host, one for
+  /// each process, and reads it back into s.
+  void WriteText(Statement* stmt, std::vector<Statement>* out) {
+    ExprPtr target = std::move(stmt->task_args[0]);
+    std::string name = target->ident;
+    const bool plain = target->kind == ExprKind::kIdentifier;
+    if (!plain) {
+      ExprPtr top = Binary('-', WidthOf(*target), Number(1));
+      name = NewNet("text", 1, false, false,
+                    std::shared_ptr<Expr>(top.release()), Zero());
+    }
+    auto file = [] {
+      ExprPtr number = Number(0);
+      number->number = number->value_bits = 0xFFFFFFFFull;
+      number->is_signed = false;
+      return number;
+    };
+    Statement write;
+    write.kind = StatementKind::kTaskCall;
+    write.task_name = stmt->task_name == "$sformat"
+                          ? "$fwrite"
+                          : "$fwrite" + stmt->task_name.substr(7);
+    write.task_args = std::move(stmt->task_args);
+    write.task_args[0] = file();
+    LowerOne(std::move(write), out);
+    auto read = std::make_unique<Expr>();
+    read->kind = ExprKind::kCall;
+    read->ident = "$fscanf";
+    read->call_args.push_back(file());
+    auto format = std::make_unique<Expr>();
+    format->kind = ExprKind::kString;
+    format->string_value = "%s";
+    read->call_args.push_back(std::move(format));
+    read->call_args.push_back(Name(name));
+    out->push_back(AssignTo(NewNet("host", 32, true, false, nullptr, nullptr),
+                            std::move(read)));
+    if (!plain) {
+      Store(*target, Name(name), out);
+    }
   }
 
   // --- tasks
@@ -2222,6 +2546,12 @@ class Calls {
   }
 
   ExprPtr WidthOf(const Expr& target) {
+    if (target.kind == ExprKind::kString) {
+      return Number(static_cast<int64_t>(target.string_value.size() * 8u));
+    }
+    if (target.kind == ExprKind::kNumber) {
+      return Number(target.has_width ? target.number_width : 32);
+    }
     if (target.kind == ExprKind::kSelect) {
       if (target.indexed_range) {
         return Number(target.indexed_width);
@@ -2944,6 +3274,18 @@ class Calls {
   std::string RunMachine(const std::string& name, const std::string&,
                          const Module&, std::vector<ExprPtr>* args,
                          std::vector<Statement>* out) {
+    if (std::count(machines_.begin(), machines_.end(), name) > 0) {
+      Fail("'" + name + "' calls itself inside of a fork");
+      return NewNet("none", 32, false, false, nullptr, nullptr);
+    }
+    machines_.push_back(name);
+    const std::string result = BuildMachine(name, args, out);
+    machines_.pop_back();
+    return result;
+  }
+
+  std::string BuildMachine(const std::string& name, std::vector<ExprPtr>* args,
+                           std::vector<Statement>* out) {
     Machine machine;
     machine.pc = NewNet("pc", 32, true, false, nullptr, nullptr);
     machine.sp = NewNet("sp", 32, true, false, nullptr, nullptr);
@@ -3031,10 +3373,10 @@ class Calls {
   Program* program_;
   Module* module_;
   LowerOptions options_;
-  Diagnostics* diagnostics_;
   Values values_;
-  bool good_ = true;
   bool real_loops_ = false;
+  std::unordered_map<std::string, std::string> watched_;  ///< "f.x": a net.
+  std::vector<std::string> machines_;  ///< Recursions that are being built.
   int fresh_ = 0;
   std::unordered_map<std::string, bool> has_to_run_;
   std::unordered_map<std::string, bool> recursive_;
@@ -3044,17 +3386,15 @@ class Calls {
 
 }  // namespace
 
-bool LowerProgram(Program* program, const LowerOptions& options,
-                  Diagnostics* diagnostics) {
+void LowerProgram(Program* program, const LowerOptions& options) {
   for (auto& module : program->modules) {
+    SpellOutEvents(&module);
     Ranges(&module).Run();
-    ForkNames(&module).Run();
     Leaves(&module).Run();
     Follows(&module).Run();
   }
   // Calls into another instance need the tasks of its module, so they go last.
   std::vector<std::vector<Task>> tasks;
-  bool good = true;
   for (auto& module : program->modules) {
     std::vector<Task> kept;
     for (const auto& task : module.tasks) {
@@ -3066,14 +3406,13 @@ bool LowerProgram(Program* program, const LowerOptions& options,
       copy.body = CopyAll(task.body);
       kept.push_back(std::move(copy));
     }
-    good = Calls(program, &module, options, diagnostics).Run() && good;
+    Calls(program, &module, options).Run();
     module.tasks = std::move(kept);
     Aborts(&module).Run();
   }
   for (auto& module : program->modules) {
     module.tasks.clear();
   }
-  return good;
 }
 
 }  // namespace gpga

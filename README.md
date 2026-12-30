@@ -16,18 +16,21 @@ can emit Metal kernels and host-side scaffolding for execution.
   64 bits.
 - `` `timescale `` with fractional delays, `real` numbers and all real functions,
   and x and z kept apart from literal to VCD file.
-- 72 regression tests are compared line by line with Icarus Verilog, in up to
+- Every instance has its own parameters down to generate blocks, widths and
+  ranges; modules may instantiate themselves, tasks and functions call themselves.
+- Switches, strengths, `inout` ports, primitives with tables, path delays.
+- 207 regression tests are compared line by line with Icarus Verilog, in up to
   four modes each: `scripts/run_sched_semantics_tests.sh`.
 
 Known gaps:
 
-- Large designs are slow: PicoRV32 compiles and runs, but only at a few hertz
-  (January 2026, not measured since).
+- Large designs are slow: PicoRV32 with multiplier and divider needs about a
+  minute for a small program with 12 memory writes (December 2026).
 - The first design with `real` numbers compiles the real library, which takes
-  about two minutes; after that it comes from `artifacts/metal_libs`.
+  about two minutes; after that it comes from `~/Library/Caches/metalfpga`.
 - A non-blocking write to a part of an array element, followed by a blocking
   write to the same element in the same time step, overwrites the whole element.
-- `x[i +: n]` with a negative `i` is x altogether, also the bits inside `x`.
+- What else is known to be wrong or missing: `docs/KNOWN_FAULTS.md`.
 
 ## Components
 
@@ -68,7 +71,9 @@ Binaries:
 
 ## Run
 
-Designs run from the repository root, where the Metal headers are found.
+The program carries the Metal headers with it and runs from any folder. To try
+changed headers without building it anew, name their folder in
+`METALFPGA_INCLUDE`.
 
 ```sh
 # Check syntax and elaborate design
@@ -112,14 +117,18 @@ Designs run from the repository root, where the Metal headers are found.
 - `--sched-vm` - run processes in the scheduler VM instead of generated code.
 - `--fallback-diag` - tell which processes the VM leaves to generated code.
 - `--count N` - number of kernel instances.
-- `--service-capacity N` - service record buffer capacity.
+- `--service-capacity N` - how many lines of output fit into the buffer of an
+  instance before the host empties it (default: 1024, less for many instances).
+- `--recursion-depth N` - how deep a task or function may call itself (default
+  1024).
 - `--max-steps N` - max scheduler steps per dispatch.
 - `--max-proc-steps N` - max scheduler steps per process.
 - `--dispatch-timeout-ms N` - GPU dispatch timeout.
 - `--run-verbose` - verbose runtime logging.
 - `--source-bindings` - use source-level shader bindings.
 - `--vcd-dir PATH` - directory for VCD output.
-- `--vcd-steps N` - scheduler step interval between VCD samples.
+- `--vcd-steps N` - look for changes every N scheduler steps as well, not only
+  at the end of every time step.
 - `+ARG[=VALUE]` - plusargs for `$test$plusargs` and `$value$plusargs`.
 
 ## CRLIBM options
@@ -142,7 +151,7 @@ See `docs/CRLIBM_ULP_COMPARE.md` for methodology and artifact layout.
 ## Environment variables
 
 - `METALFPGA_STRING_PAD=zero|space` - string literal padding (default `zero`).
-- `METALFPGA_SPECIFY_DELAY_SELECT=fast|slow` - specify delay selection (default `fast`).
+- `METALFPGA_SPECIFY_DELAY_SELECT=fast|slow` - path delays from `min:typ:max` (default: `typ`).
 - `METALFPGA_NEGATIVE_SETUP_MODE=allow|clamp|error` - negative setup handling (default `allow`).
 - `METALFPGA_SDF_VERBOSE=1` - log SDF match/mismatch details.
 

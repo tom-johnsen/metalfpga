@@ -12,6 +12,8 @@
 #   // plusargs: +foo +n=5
 # A test with x or z literals or tristate gates runs in the 4-state modes only:
 #   // modes: 4state
+# And one that needs an option of Icarus names it:
+#   // icarus: -gspecify
 set -u
 
 CLI="${1:-build/metalfpga_cli}"
@@ -41,7 +43,9 @@ known_issue() {
 pass=0; fail=0; xfail=0; xpass=0
 for src in "$DIR"/t_*.v; do
   t="$(basename "$src" .v)"
-  if ! iverilog -g2005 -o "$WORK/$t.vvp" "$src" 2>"$WORK/$t.iverr"; then
+  extra="$(sed -n 's,^// icarus: *,,p' "$src" | head -n 1)"
+  # shellcheck disable=SC2086
+  if ! iverilog -g2005 $extra -o "$WORK/$t.vvp" "$src" 2>"$WORK/$t.iverr"; then
     echo "ERROR $t: iverilog failed"; cat "$WORK/$t.iverr"; fail=$((fail + 1)); continue
   fi
   plusargs="$(sed -n 's,^// plusargs: *,,p' "$src" | head -n 1)"

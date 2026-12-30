@@ -1,0 +1,20 @@
+module t_net_sa;
+  wire [2:0] idx [7:0];
+  genvar g;
+  generate for (g = 0;
+  g < 8;
+  g = g + 1) begin : gg assign idx[g] = g;
+  end endgenerate reg [7:0] a [7:0];
+  integer i;
+  initial begin a[1] = 0;
+  a[2] = 0;
+  a[3] = 0;
+  #1 a[1][idx[1]*4 +: 4] = 4'ha;
+  $display("n %h", a[1]);
+  a[idx[2]] = 8'hbc;
+  $display("n %h", a[2]);
+  a[idx[3]][idx[0]*4 +: 4] = 4'hd;
+  $display("n %h", a[3]);
+  i = 5;
+  $display("n %0d %0d", idx[i], idx[7]);
+  end endmodule

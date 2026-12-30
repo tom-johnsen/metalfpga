@@ -1,0 +1,21 @@
+module t_net_ub;
+  parameter real P = 1.5;
+  reg [3:0] r;
+  real v;
+  integer i;
+  initial begin case (P) 1.0: r = 1;
+  1.5: r = 2;
+  default: r = 3;
+  endcase $display("n %0d", r);
+  v = 2;
+  case (v) 1: r = 4;
+  2: r = 5;
+  2.5: r = 6;
+  default: r = 7;
+  endcase $display("n %0d", r);
+  i = 2;
+  case (i) 1.0: r = 8;
+  2.0: r = 9;
+  default: r = 10;
+  endcase $display("n %0d", r);
+  end endmodule

@@ -1,0 +1,24 @@
+module t_net_um1;
+  reg signed [2:0] a;
+  reg [62:0] r;
+  reg [2:0] u;
+  reg signed [40:0] s;
+  initial begin a = -1;
+  u = 7;
+  s = a;
+  $display("n %h", s);
+  r = a;
+  $display("n %h", r);
+  r = -u;
+  $display("n %h", r);
+  r = ~u;
+  $display("n %h", r);
+  r = a ** 3;
+  $display("n %h", r);
+  r = (a ** 2) + 0;
+  $display("n %h", r);
+  r = u ** a;
+  $display("n %h", r);
+  r = {a ** 3};
+  $display("n %h", r);
+  end endmodule

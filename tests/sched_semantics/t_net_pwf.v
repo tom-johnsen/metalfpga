@@ -1,0 +1,25 @@
+module t_net_pwf;
+  reg [70:0] u, v;
+  reg [130:0] x;
+  real r;
+  reg [2:0] s;
+  reg signed [79:0] n;
+  initial begin u = 3;
+  v = 7;
+  x = 131'h4_00000000_00000000_00000000_00000001;
+  s = 5;
+  $display("n %0d %0d", s == 5 ? s > 2 ? 1 : 2 : 3, s[0] ? s[1] ? 4 : s[2] ? 5 : 6 : 7);
+  $display("n %h %h", x ? x : v, (x >> 130) ? v : x);
+  r = (u > 2) ? 1.5 : u;
+  $display("n %f %f", r, (v == 7) ? r : u);
+  if (x ? u * v == 21 : 0) $display("n yes");
+  $display("n %0d", (u == 5) ? 71'd1 : u ** 40);
+  r = x;
+  $display("n %e", r);
+  n = -5;
+  r = n;
+  $display("n %f %f", r, n * 0.5);
+  n = {1'b1, 79'b0};
+  r = n;
+  $display("n %e", r);
+  end endmodule

@@ -1,0 +1,22 @@
+module t_net_yb2;
+  reg [199:0] big;
+  reg signed [99:0] s, t;
+  reg a, b, c, d;
+  reg [99:0] u;
+  initial begin big = 1;
+  s = -5;
+  t = 3;
+  a = s < t;
+  b = s > t;
+  c = s <= -5;
+  d = s >= 0;
+  $display("n %b%b%b%b", a, b, c, d);
+  if (s < 0) $display("n neg");
+  $display("n %0d %0d %0d %0d", s >>> 1, s / t, s % t, s * t);
+  $display("n %b %b %b", s < t, s == -5, s === -100'sd5);
+  while (s < 0) s = s + 2;
+  $display("n %0d %0d", s, -s);
+  u = -1;
+  $display("n %b", u > t);
+  $display("n %h", big);
+  end endmodule

@@ -1,0 +1,21 @@
+module t_net_sb;
+  integer cc;
+  reg signed [19:0] y;
+  real r;
+  initial begin for (cc = 0;
+  cc < 5;
+  cc = cc + 1) begin y = $floor(200000.0*$sin(cc*0.81)+0.5);
+  $display("n %7d", y);
+  end r = $floor(0.5);
+  $display("n %f", r);
+  y = $floor(0.5);
+  $display("n %0d", y);
+  y = $ceil(-0.5);
+  $display("n %0d", y);
+  y = 0.4;
+  $display("n %0d", y);
+  y = $sin(0) + 0.5;
+  $display("n %0d", y);
+  y = $floor(-0.5);
+  $display("n %0d", y);
+  end endmodule

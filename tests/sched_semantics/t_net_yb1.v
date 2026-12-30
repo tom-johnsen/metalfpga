@@ -1,0 +1,20 @@
+module t_net_yb1;
+  reg signed [99:0] s, t;
+  reg a, b, c, d;
+  integer i;
+  initial begin s = -5;
+  t = 3;
+  a = s < t;
+  b = s > t;
+  c = s <= -5;
+  d = s >= 0;
+  $display("n %b%b%b%b", a, b, c, d);
+  if (s < 0) $display("n neg");
+  if (s < t) $display("n lt");
+  i = -7;
+  if (s > i) $display("n gt");
+  $display("n %0d", s >>> 1);
+  $display("n %b %b", s < t, $signed(s) > -6);
+  while (s < 0) s = s + 2;
+  $display("n %0d", s);
+  end endmodule

@@ -1,0 +1,21 @@
+module t_net_sf;
+  function [2:0] f(input signed [2:0] v);
+  begin case (v) 4'b0110: f = 1;
+  3'sb110: f = 2;
+  2'sb10: f = 3;
+  default: f = 4;
+  endcase $display("n in %0d", f);
+  end endfunction reg [2:0] r;
+  reg signed [2:0] v;
+  initial begin r = f(3'sb110);
+  $display("n %0d", r);
+  v = 3'sb110;
+  case (v) 4'b1110: r = 1;
+  3'sb110: r = 2;
+  default: r = 3;
+  endcase $display("n %0d", r);
+  case (v) 4'sb1110: r = 1;
+  3'b110: r = 2;
+  default: r = 3;
+  endcase $display("n %0d", r);
+  end endmodule

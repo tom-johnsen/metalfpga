@@ -1,5 +1,7 @@
 #include "core/elaboration.hh"
 
+#include "core/lowering.hh"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -590,7 +592,6 @@ bool ResolveRangeWidth(int default_width,
 bool SignalIsReal(const Module& module, const std::string& name);
 int ExprWidth(const Expr& expr, const Module& module);
 bool ExprHasSystemCall(const Expr& expr);
-bool StatementHasSystemCall(const Statement& statement);
 bool CloneStatement(
     const Statement& statement,
     const std::function<std::string(const std::string&)>& rename,
@@ -685,12 +686,49 @@ bool ExprUsesRealConst(const Expr& expr, const ParamBindings& params) {
   return false;
 }
 
+bool UsesReal(const Function& func) {
+  auto real = [](const auto& list) {
+    return std::any_of(list.begin(), list.end(),
+                       [](const auto& var) { return var.is_real; });
+  };
+  return func.is_real || real(func.args) || real(func.locals);
+}
+
+/// Is there a call of a function that works with real numbers?
+bool CallsRealFunction(const Expr& expr, const Module& module) {
+  if (expr.kind == ExprKind::kCall) {
+    const Function* func = FindFunction(module, expr.ident);
+    if (func && UsesReal(*func)) {
+      return true;
+    }
+  }
+  for (const auto* part : {&expr.operand, &expr.lhs, &expr.rhs, &expr.condition,
+                           &expr.then_expr, &expr.else_expr}) {
+    if (*part && CallsRealFunction(**part, module)) {
+      return true;
+    }
+  }
+  for (const auto& arg : expr.call_args) {
+    if (arg && CallsRealFunction(*arg, module)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool EvalConstExprRealValue(const Expr& expr, const ParamBindings& params,
                             const Module& module, double* out_value,
                             Diagnostics* diagnostics) {
-  (void)module;
   if (!out_value) {
     return false;
+  }
+  if (CallsRealFunction(expr, module)) {
+    auto inlined = CloneExprWithParams(
+        expr, [](const std::string& ident) { return ident; }, params, &module,
+        diagnostics, nullptr);
+    return inlined && !CallsRealFunction(*inlined, module) &&
+           EvalConstExprRealValue(*inlined, params, module, out_value,
+                                  diagnostics);
   }
   if (!ExprUsesRealConst(expr, params)) {
     int64_t value = 0;
@@ -1231,10 +1269,62 @@ bool EvalConstExprInScope(const Expr& expr, const Module& module,
                                  diagnostics, call_stack)) {
     return false;
   }
+  // Inside of { } a variable is as wide as it was declared.
+  std::function<void(std::unique_ptr<Expr>*, bool)> widths =
+      [&](std::unique_ptr<Expr>* part, bool joined) {
+        if (!*part) {
+          return;
+        }
+        Expr& node = **part;
+        if (node.kind == ExprKind::kIdentifier) {
+          auto it = scope.vars.find(node.ident);
+          if (joined && it != scope.vars.end() && it->second.initialized &&
+              it->second.width <= 64) {
+            *part = MakeNumberExprWidth(
+                static_cast<uint64_t>(it->second.value) &
+                    MaskForWidth64(it->second.width),
+                it->second.width);
+          }
+          return;
+        }
+        const int width = node.number_width;
+        if (node.kind == ExprKind::kNumber && !joined && node.is_signed &&
+            node.has_base && node.has_width && width > 0 && width < 64 &&
+            (node.x_bits | node.z_bits) == 0u &&
+            ((node.value_bits >> (width - 1)) & 1u) != 0u) {
+          node.value_bits |= ~MaskForWidth64(width);  // 2'sb10 is -2
+          node.number = node.value_bits;
+          node.number_width = 64;
+          return;
+        }
+        joined = joined || node.kind == ExprKind::kConcat;
+        for (auto* inner : {&node.operand, &node.lhs, &node.rhs,
+                            &node.condition, &node.then_expr, &node.else_expr,
+                            &node.index, &node.msb_expr, &node.lsb_expr}) {
+          widths(inner, joined);
+        }
+        if (node.base && node.base->kind != ExprKind::kIdentifier) {
+          widths(&node.base, joined);
+        }
+        for (auto& element : node.elements) {
+          widths(&element, true);
+        }
+      };
+  widths(&resolved, false);
   std::unordered_map<std::string, int64_t> scope_values = params.values;
   for (const auto& entry : scope.vars) {
     if (entry.second.initialized) {
-      scope_values[entry.first] = entry.second.value;
+      int64_t value = entry.second.value;
+      const int width = entry.second.width;
+      if (width > 0 && width < 64) {
+        const uint64_t bits =
+            static_cast<uint64_t>(value) & MaskForWidth64(width);
+        const bool minus =
+            entry.second.is_signed && ((bits >> (width - 1)) & 1u) != 0u;
+        value = static_cast<int64_t>(minus ? bits | ~MaskForWidth64(width)
+                                           : bits);
+      }
+      scope_values[entry.first] = value;
     }
   }
   std::string error;
@@ -2189,133 +2279,6 @@ bool EvalConstExprWithParams(const Expr& expr, const ParamBindings& params,
   return true;
 }
 
-bool ContainsAssignToVar(const Statement& statement,
-                          const std::string& name) {
-  if (statement.kind == StatementKind::kAssign ||
-      statement.kind == StatementKind::kForce ||
-      statement.kind == StatementKind::kRelease) {
-    return statement.assign.lhs == name;
-  }
-  if (statement.kind == StatementKind::kIf) {
-    for (const auto& inner : statement.then_branch) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    for (const auto& inner : statement.else_branch) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kBlock) {
-    for (const auto& inner : statement.block) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kCase) {
-    for (const auto& item : statement.case_items) {
-      for (const auto& inner : item.body) {
-        if (ContainsAssignToVar(inner, name)) {
-          return true;
-        }
-      }
-    }
-    for (const auto& inner : statement.default_branch) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kFor) {
-    for (const auto& inner : statement.for_body) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kWhile) {
-    for (const auto& inner : statement.while_body) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kRepeat) {
-    for (const auto& inner : statement.repeat_body) {
-      if (ContainsAssignToVar(inner, name)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  return false;
-}
-
-bool FindLoopVarUpdate(const std::vector<Statement>& body,
-                       const std::string& loop_var,
-                       const ParamBindings& params, int64_t* next_value,
-                       bool* found, Diagnostics* diagnostics) {
-  for (const auto& stmt : body) {
-    if (stmt.kind == StatementKind::kAssign) {
-      if (stmt.assign.lhs != loop_var) {
-        continue;
-      }
-      if (stmt.assign.lhs_index || !stmt.assign.lhs_indices.empty() ||
-          stmt.assign.lhs_has_range) {
-        diagnostics->Add(Severity::kError,
-                         "while-loop step cannot use indexed assignment in v0");
-        return false;
-      }
-      if (!stmt.assign.rhs) {
-        diagnostics->Add(Severity::kError,
-                         "while-loop step missing rhs in v0");
-        return false;
-      }
-      int64_t value = 0;
-      if (!EvalConstExprWithParams(*stmt.assign.rhs, params, &value,
-                                   diagnostics, "while-loop step")) {
-        return false;
-      }
-      *next_value = value;
-      *found = true;
-      continue;
-    }
-    if (stmt.kind == StatementKind::kIf || stmt.kind == StatementKind::kCase) {
-      if (ContainsAssignToVar(stmt, loop_var)) {
-        diagnostics->Add(Severity::kError,
-                         "while-loop step must be unconditional in v0");
-        return false;
-      }
-      continue;
-    }
-    if (stmt.kind == StatementKind::kBlock) {
-      if (!FindLoopVarUpdate(stmt.block, loop_var, params, next_value, found,
-                             diagnostics)) {
-        return false;
-      }
-      continue;
-    }
-    if (stmt.kind == StatementKind::kFor || stmt.kind == StatementKind::kWhile ||
-        stmt.kind == StatementKind::kRepeat) {
-      if (ContainsAssignToVar(stmt, loop_var)) {
-        diagnostics->Add(Severity::kError,
-                         "while-loop step cannot be inside a nested loop in v0");
-        return false;
-      }
-      continue;
-    }
-  }
-  return true;
-}
-
 bool ResolveRangeWidth(int default_width,
                        const std::shared_ptr<Expr>& msb_expr,
                        const std::shared_ptr<Expr>& lsb_expr,
@@ -2518,6 +2481,14 @@ std::unique_ptr<Expr> LowerSystemFunctionCall(
       return nullptr;
     }
     int width = ExprWidth(*resolved, module);
+    if (resolved->kind == ExprKind::kIdentifier) {
+      const Net* net = FindNet(module, resolved->ident);
+      if (net && !ResolveRangeWidth(net->width, net->msb_expr, net->lsb_expr,
+                                    params, module, &width, diagnostics,
+                                    "net '" + net->name + "'")) {
+        return nullptr;
+      }
+    }
     return make_u32(static_cast<uint64_t>(width));
   }
   if (expr.ident == "$size") {
@@ -2914,7 +2885,7 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
       return MakeCastExpr(std::move(body), width, func->is_signed);
     }
     std::vector<int64_t> arg_values;
-    bool all_const = true;
+    bool all_const = !UsesReal(*func);
     arg_values.reserve(arg_clones.size());
     for (const auto& arg : arg_clones) {
       int64_t value = 0;
@@ -2932,7 +2903,10 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
         if (func->is_signed) {
           return MakeNumberExprSignedWidth(result, func->width);
         }
-        return MakeNumberExprWidth(static_cast<uint64_t>(result), func->width);
+        auto number =
+            MakeNumberExprWidth(static_cast<uint64_t>(result), func->width);
+        number->has_base = true;  // without one it would be signed
+        return number;
       }
       return nullptr;
     }
@@ -4472,7 +4446,10 @@ std::unique_ptr<Expr> SimplifyExpr(std::unique_ptr<Expr> expr,
       int base_width = ExprWidth(*expr->base, module);
       int lo = std::min(expr->msb, expr->lsb);
       int hi = std::max(expr->msb, expr->lsb);
-      if (lo == 0 && hi == base_width - 1) {
+      // A part of a signed number is unsigned, even if it is all of it.
+      const bool same_sign = expr->base->kind != ExprKind::kIdentifier ||
+                             !SignalSigned(module, expr->base->ident);
+      if (lo == 0 && hi == base_width - 1 && same_sign) {
         return std::move(expr->base);
       }
     }
@@ -4532,6 +4509,37 @@ bool IsLongConstant(const Expr& expr, const ParamBindings& params) {
     return false;
   };
   return !calls(&expr);
+}
+
+/// Operators on numbers like 8'sb1010 only (a shift may be by a plain 3).
+bool AllSized(const Expr& expr) {
+  if (expr.kind == ExprKind::kNumber) {
+    return expr.has_width && expr.has_base && !expr.is_unsized &&
+           !expr.is_real_literal && (expr.x_bits | expr.z_bits) == 0u;
+  }
+  if (expr.kind == ExprKind::kUnary) {
+    return std::strchr("+-~", expr.unary_op) != nullptr && expr.operand &&
+           AllSized(*expr.operand);
+  }
+  if (expr.kind != ExprKind::kBinary || !expr.lhs || !expr.rhs ||
+      !AllSized(*expr.lhs)) {
+    return false;
+  }
+  if (std::strchr("lrR", expr.op) != nullptr) {
+    return AllSized(*expr.rhs) || expr.rhs->kind == ExprKind::kNumber;
+  }
+  return std::strchr("+-*/%&|^", expr.op) != nullptr && AllSized(*expr.rhs);
+}
+
+bool HasSign(const Expr& expr) {
+  if (expr.kind == ExprKind::kUnary) {
+    return HasSign(*expr.operand);
+  }
+  if (expr.kind == ExprKind::kBinary) {
+    return HasSign(*expr.lhs) &&
+           (std::strchr("lrR", expr.op) != nullptr || HasSign(*expr.rhs));
+  }
+  return expr.is_signed;
 }
 
 bool BuildParamBindings(const Module& module, const Instance* instance,
@@ -4621,7 +4629,23 @@ bool BuildParamBindings(const Module& module, const Instance* instance,
       return false;
     }
     double real_value = 0.0;
-    if (param.is_real) {
+    bool is_real = param.is_real;
+    std::unique_ptr<Expr> rounded;
+    if (!is_real && CallsRealFunction(*expr, module)) {
+      // "parameter P = f(1);" takes the type of its value, "integer P" rounds.
+      if (param.width == 0 && !param.has_sign && !param.msb_expr) {
+        is_real = true;
+      } else {
+        if (!EvalConstExprRealValueWithFunctions(
+                *expr, *eval_params, module, &real_value, diagnostics,
+                "parameter '" + param.name + "'")) {
+          return false;
+        }
+        rounded = MakeNumberExprSignedWidth(std::llround(real_value), 64);
+        expr = rounded.get();
+      }
+    }
+    if (is_real) {
       if (eval_params == &bindings) {
         if (!EvalConstExprRealValueWithFunctions(
                 *expr, bindings, module, &real_value, diagnostics,
@@ -4660,7 +4684,7 @@ bool BuildParamBindings(const Module& module, const Instance* instance,
     }
     ConstScope empty_scope;
     std::unordered_set<std::string> call_stack;
-    if (param.is_real) {
+    if (is_real) {
       resolved = MakeRealLiteralExpr(real_value);
     } else {
       if (!ResolveConstFunctionCalls(resolved.get(), module, *expr_params,
@@ -4674,18 +4698,36 @@ bool BuildParamBindings(const Module& module, const Instance* instance,
                              "parameter '" + param.name + "'")) {
         return false;
       }
+      bool is_signed = param.is_signed;
+      const Expr* digits = resolved.get();
+      while (digits->kind == ExprKind::kUnary && digits->operand &&
+             (digits->unary_op == '-' || digits->unary_op == '+')) {
+        digits = digits->operand.get();
+      }
+      if (width == 0 && !param.has_sign && digits != resolved.get() &&
+          digits->kind == ExprKind::kNumber && !digits->is_real_literal) {
+        // "-1" is one number from here on, not an operator and a number.
+        width = digits->has_width ? digits->number_width : 32;
+        is_signed = digits->is_signed || !digits->has_base;
+      }
+      if (width == 0 && !param.has_sign && AllSized(*resolved)) {
+        // The parameter stands for its value, not for the operators: what is
+        // around it later must not reach into them.
+        width = ExprWidth(*resolved, module);
+        is_signed = HasSign(*resolved);
+      }
       if (width == 0 && param.has_sign) {
         width = resolved->kind == ExprKind::kNumber && resolved->has_width
                     ? resolved->number_width
                     : 32;
       }
       if (width > 0) {
-        resolved = MakeCastExpr(std::move(resolved), width, param.is_signed);
+        resolved = MakeCastExpr(std::move(resolved), width, is_signed);
         auto it = bindings.values.find(param.name);
         if (it != bindings.values.end() && width < 64) {
           uint64_t bits =
               static_cast<uint64_t>(it->second) & MaskForWidth64(width);
-          if (param.is_signed && ((bits >> (width - 1)) & 1u) != 0u) {
+          if (is_signed && ((bits >> (width - 1)) & 1u) != 0u) {
             bits |= ~MaskForWidth64(width);
           }
           it->second = static_cast<int64_t>(bits);
@@ -4698,7 +4740,7 @@ bool BuildParamBindings(const Module& module, const Instance* instance,
           number->value_bits = number->number;
           number->number_width = width;
           number->has_width = true;
-          number->is_signed = param.is_signed;
+          number->is_signed = is_signed;
           resolved = std::move(number);
         }
       }
@@ -5485,184 +5527,6 @@ bool ExprHasSystemCall(const Expr& expr) {
     case ExprKind::kCall:
       return !expr.ident.empty() && expr.ident.front() == '$' &&
              expr.ident != "$time";
-  }
-  return false;
-}
-
-bool StatementHasSystemCall(const Statement& statement) {
-  if (statement.kind == StatementKind::kAssign ||
-      statement.kind == StatementKind::kForce ||
-      statement.kind == StatementKind::kRelease) {
-    if (statement.assign.rhs && ExprHasSystemCall(*statement.assign.rhs)) {
-      return true;
-    }
-    if (statement.assign.lhs_index &&
-        ExprHasSystemCall(*statement.assign.lhs_index)) {
-      return true;
-    }
-    for (const auto& idx : statement.assign.lhs_indices) {
-      if (idx && ExprHasSystemCall(*idx)) {
-        return true;
-      }
-    }
-    if (statement.assign.lhs_msb_expr &&
-        ExprHasSystemCall(*statement.assign.lhs_msb_expr)) {
-      return true;
-    }
-    if (statement.assign.lhs_lsb_expr &&
-        ExprHasSystemCall(*statement.assign.lhs_lsb_expr)) {
-      return true;
-    }
-    if (statement.assign.delay &&
-        ExprHasSystemCall(*statement.assign.delay)) {
-      return true;
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kIf) {
-    if (statement.condition &&
-        ExprHasSystemCall(*statement.condition)) {
-      return true;
-    }
-    for (const auto& stmt : statement.then_branch) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    for (const auto& stmt : statement.else_branch) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kBlock) {
-    for (const auto& stmt : statement.block) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kCase) {
-    if (statement.case_expr &&
-        ExprHasSystemCall(*statement.case_expr)) {
-      return true;
-    }
-    for (const auto& item : statement.case_items) {
-      for (const auto& stmt : item.body) {
-        if (StatementHasSystemCall(stmt)) {
-          return true;
-        }
-      }
-    }
-    for (const auto& stmt : statement.default_branch) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kFor) {
-    if (statement.for_init_rhs &&
-        ExprHasSystemCall(*statement.for_init_rhs)) {
-      return true;
-    }
-    if (statement.for_condition &&
-        ExprHasSystemCall(*statement.for_condition)) {
-      return true;
-    }
-    if (statement.for_step_rhs &&
-        ExprHasSystemCall(*statement.for_step_rhs)) {
-      return true;
-    }
-    for (const auto& stmt : statement.for_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kWhile) {
-    if (statement.while_condition &&
-        ExprHasSystemCall(*statement.while_condition)) {
-      return true;
-    }
-    for (const auto& stmt : statement.while_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kRepeat) {
-    if (statement.repeat_count &&
-        ExprHasSystemCall(*statement.repeat_count)) {
-      return true;
-    }
-    for (const auto& stmt : statement.repeat_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kDelay) {
-    if (statement.delay && ExprHasSystemCall(*statement.delay)) {
-      return true;
-    }
-    for (const auto& stmt : statement.delay_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kEventControl) {
-    if (!statement.event_items.empty()) {
-      for (const auto& item : statement.event_items) {
-        if (item.expr && ExprHasSystemCall(*item.expr)) {
-          return true;
-        }
-      }
-    } else if (statement.event_expr &&
-               ExprHasSystemCall(*statement.event_expr)) {
-      return true;
-    }
-    for (const auto& stmt : statement.event_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kWait) {
-    if (statement.wait_condition &&
-        ExprHasSystemCall(*statement.wait_condition)) {
-      return true;
-    }
-    for (const auto& stmt : statement.wait_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kForever) {
-    for (const auto& stmt : statement.forever_body) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (statement.kind == StatementKind::kFork) {
-    for (const auto& stmt : statement.fork_branches) {
-      if (StatementHasSystemCall(stmt)) {
-        return true;
-      }
-    }
-    return false;
   }
   return false;
 }
@@ -6634,10 +6498,322 @@ class OutOfRange {
   std::unordered_map<std::string, const Net*> nets_;
 };
 
+/// "always @(posedge c) $strobe(...)": the generators number the statements for
+/// $strobe and $monitor in the module and find them in a process. An always
+/// block reaches them as a copy, so such a one is written as a loop.
+void AlwaysAsLoops(Module* flat) {
+  std::function<bool(const std::vector<Statement>&)> later =
+      [&](const std::vector<Statement>& statements) {
+        for (const auto& stmt : statements) {
+          if (stmt.kind == StatementKind::kTaskCall &&
+              (stmt.task_name.find("strobe") != std::string::npos ||
+               stmt.task_name.find("monitor") != std::string::npos)) {
+            return true;
+          }
+          if (stmt.kind == StatementKind::kEventControl) {
+            return true;  // "always @* begin a = b; @* c = d; end"
+          }
+          for (const auto* body :
+               {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+                &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+                &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+                &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+            if (later(*body)) {
+              return true;
+            }
+          }
+          for (const auto& item : stmt.case_items) {
+            if (later(item.body)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+  for (auto& block : flat->always_blocks) {
+    if (block.edge == EdgeKind::kInitial) {
+      continue;
+    }
+    const bool vector = block.edge != EdgeKind::kCombinational &&
+                        SignalWidth(*flat, block.clock) > 1;
+    if (!vector && !later(block.statements)) {
+      continue;
+    }
+    Statement wait;
+    wait.kind = StatementKind::kEventControl;
+    wait.event_edge = EventEdgeKind::kAny;
+    if (block.edge != EdgeKind::kCombinational) {
+      wait.event_edge = block.edge == EdgeKind::kPosedge
+                            ? EventEdgeKind::kPosedge
+                            : EventEdgeKind::kNegedge;
+      wait.event_expr = MakeIdentifierExpr(block.clock);
+    }
+    wait.event_body = std::move(block.statements);
+    Statement forever;
+    forever.kind = StatementKind::kForever;
+    forever.forever_body.push_back(std::move(wait));
+    block.statements.clear();
+    block.statements.push_back(std::move(forever));
+    block.edge = EdgeKind::kInitial;
+    block.sensitivity.clear();
+  }
+}
+
+/// "p[i +: 3] = a;" where i may be such that only a part of the three bits
+/// exists: those are written, and read, all the same.
+class PartsOverTheEdge {
+ public:
+  explicit PartsOverTheEdge(Module* flat) : flat_(flat) {}
+
+  void Run() {
+    for (auto& assign : flat_->assigns) {
+      Reads(&assign.rhs);
+    }
+    for (auto& block : flat_->always_blocks) {
+      Statements(&block.statements);
+    }
+    for (auto& net : added_) {
+      flat_->nets.push_back(std::move(net));
+    }
+  }
+
+ private:
+  using ExprPtr = std::unique_ptr<Expr>;
+
+  static ExprPtr Number(int64_t value) {
+    return MakeNumberExprSignedWidth(value, 32);
+  }
+
+  /// Can `index` be negative? Unsigned names cannot, differences can.
+  bool MayBeNegative(const Expr& index) const {
+    if (gpga::EvalConstExpr(index, {}, nullptr_value(), nullptr)) {
+      return false;
+    }
+    if (index.kind == ExprKind::kIdentifier) {
+      return SignalSigned(*flat_, index.ident);
+    }
+    if (index.kind == ExprKind::kNumber) {
+      return false;
+    }
+    if (index.kind == ExprKind::kBinary) {
+      if (index.op == '-') {
+        return true;
+      }
+      if (index.op == '+' || index.op == '*' || index.op == 'l' ||
+          index.op == 'r' || index.op == '/' || index.op == '%') {
+        return MayBeNegative(*index.lhs) ||
+               (index.op != 'l' && index.op != 'r' &&
+                MayBeNegative(*index.rhs));
+      }
+      return false;
+    }
+    if (index.kind == ExprKind::kUnary) {
+      return index.unary_op == '-' || index.unary_op == '~' ||
+             index.unary_op == 'S' ||
+             (index.unary_op == 'K' && index.is_signed);
+    }
+    if (index.kind == ExprKind::kTernary) {
+      return MayBeNegative(*index.then_expr) || MayBeNegative(*index.else_expr);
+    }
+    return false;
+  }
+
+  static int64_t* nullptr_value() {
+    static int64_t ignored = 0;
+    return &ignored;
+  }
+
+  void Reads(ExprPtr* slot) {
+    Expr* expr = slot->get();
+    if (!expr) {
+      return;
+    }
+    for (auto* part :
+         {&expr->operand, &expr->lhs, &expr->rhs, &expr->condition,
+          &expr->then_expr, &expr->else_expr, &expr->base, &expr->index,
+          &expr->repeat_expr}) {
+      Reads(part);
+    }
+    for (auto& element : expr->elements) {
+      Reads(&element);
+    }
+    if (expr->kind == ExprKind::kCall && !expr->ident.empty() &&
+        expr->ident[0] == '$' && expr->ident != "$signed" &&
+        expr->ident != "$unsigned") {
+      return;
+    }
+    for (auto& arg : expr->call_args) {
+      Reads(&arg);
+    }
+    if (expr->kind != ExprKind::kSelect || !expr->indexed_range ||
+        !expr->base || expr->base->kind != ExprKind::kIdentifier ||
+        !expr->lsb_expr || expr->indexed_width <= 1 ||
+        !MayBeNegative(*expr->lsb_expr)) {
+      return;
+    }
+    const Net* net = FindNet(*flat_, expr->base->ident);
+    if (!net || net->array_size > 0 || net->is_real) {
+      return;
+    }
+    const int width = expr->indexed_width;
+    auto low = [&] { return gpga::CloneExpr(*expr->lsb_expr); };
+    auto wide = std::make_unique<Expr>();  // {p, xxx} >> (i + 3)
+    wide->kind = ExprKind::kConcat;
+    wide->elements.push_back(gpga::CloneExpr(*expr->base));
+    wide->elements.push_back(MakeAllXExpr(width));
+    ExprPtr moved = MakeCastExpr(
+        MakeBinaryExpr('r', std::move(wide),
+                       MakeUnaryExpr('U', MakeBinaryExpr('+', low(),
+                                                         Number(width)))),
+        width, false);
+    ExprPtr below = MakeTernaryExpr(
+        MakeBinaryExpr('<', Signed32(low()), Number(-width)),
+        MakeAllXExpr(width), std::move(moved));
+    ExprPtr negative = MakeBinaryExpr('<', Signed32(low()), Number(0));
+    ExprPtr usual = std::move(*slot);
+    *slot = MakeTernaryExpr(std::move(negative), std::move(below),
+                            std::move(usual));
+  }
+
+  static ExprPtr Signed32(ExprPtr value) {
+    return MakeCastExpr(std::move(value), 32, true);
+  }
+
+  std::string AddNet(const char* what, int width) {
+    Net net;
+    net.type = NetType::kReg;
+    net.name = "__gpga_held_" + std::string(what) + std::to_string(count_++);
+    net.width = width;
+    added_.push_back(net);
+    return added_.back().name;
+  }
+
+  static Statement Set(const std::string& name, ExprPtr value) {
+    Statement stmt;
+    stmt.kind = StatementKind::kAssign;
+    stmt.assign.lhs = name;
+    stmt.assign.rhs = std::move(value);
+    stmt.assign.nonblocking = false;
+    return stmt;
+  }
+
+  /// The largest number that an expression of plain names can have.
+  uint64_t Most(const Expr& index) const {
+    if (index.kind == ExprKind::kIdentifier) {
+      const int width = SignalWidth(*flat_, index.ident);
+      return width >= 32 || width <= 0 ? ~0ull : MaskForWidth64(width);
+    }
+    int64_t value = 0;
+    if (gpga::EvalConstExpr(index, {}, &value, nullptr)) {
+      return value < 0 ? ~0ull : static_cast<uint64_t>(value);
+    }
+    if (index.kind == ExprKind::kBinary &&
+        (index.op == '*' || index.op == '+')) {
+      const uint64_t a = Most(*index.lhs);
+      const uint64_t b = Most(*index.rhs);
+      if (a > 0xFFFFFFFFull || b > 0xFFFFFFFFull) {
+        return ~0ull;
+      }
+      return index.op == '*' ? a * b : a + b;
+    }
+    return ~0ull;
+  }
+
+  void Statements(std::vector<Statement>* statements) {
+    for (auto& stmt : *statements) {
+      for (auto* slot :
+           {&stmt.assign.rhs, &stmt.condition, &stmt.while_condition,
+            &stmt.repeat_count, &stmt.wait_condition, &stmt.case_expr}) {
+        Reads(slot);
+      }
+      if (stmt.kind == StatementKind::kTaskCall) {
+        for (auto& arg : stmt.task_args) {
+          Reads(&arg);
+        }
+      }
+      for (auto* body :
+           {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+            &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+            &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+            &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+        Statements(body);
+      }
+      for (auto& item : stmt.case_items) {
+        Statements(&item.body);
+      }
+      Write(&stmt);
+    }
+  }
+
+  void Write(Statement* stmt) {
+    SequentialAssign& assign = stmt->assign;
+    if (stmt->kind != StatementKind::kAssign || !assign.lhs_indexed_range ||
+        !assign.lhs_lsb_expr || assign.lhs_index ||
+        !assign.lhs_indices.empty() || assign.delay || !assign.rhs) {
+      return;
+    }
+    const Net* net = FindNet(*flat_, assign.lhs);
+    const int width = assign.lhs_indexed_width;
+    int64_t ignored = 0;
+    if (!net || net->array_size > 0 || net->is_real || width <= 1 ||
+        gpga::EvalConstExpr(*assign.lhs_lsb_expr, {}, &ignored, nullptr) ||
+        (net->width >= width &&
+         Most(*assign.lhs_lsb_expr) <=
+             static_cast<uint64_t>(net->width - width))) {
+      return;
+    }
+    const std::string value = AddNet("part", width);
+    const std::string low = AddNet("low", 32);
+    std::vector<Statement> all;
+    all.push_back(Set(value, std::move(assign.rhs)));
+    all.push_back(Set(low, std::move(assign.lhs_lsb_expr)));
+    Statement choose;
+    choose.kind = StatementKind::kIf;
+    choose.condition = MakeBinaryExpr(
+        'L', MakeIdentifierExpr(low),
+        MakeUnaryExpr('U', Number(net->width - width)));
+    for (int bit = 0; bit < width; ++bit) {
+      Statement one;
+      one.kind = StatementKind::kAssign;
+      one.assign.lhs = assign.lhs;
+      one.assign.nonblocking = assign.nonblocking;
+      one.assign.lhs_index = MakeBinaryExpr('+', MakeIdentifierExpr(low),
+                                            MakeUnaryExpr('U', Number(bit)));
+      one.assign.rhs = MakeRangeSelectExpr(MakeIdentifierExpr(value), bit, bit);
+      one.assign.rhs->has_range = false;
+      choose.else_branch.push_back(std::move(one));
+    }
+    Statement inside;
+    inside.kind = StatementKind::kAssign;
+    inside.assign = std::move(assign);
+    inside.assign.rhs = MakeIdentifierExpr(value);
+    inside.assign.lhs_lsb_expr = MakeIdentifierExpr(low);
+    inside.assign.lhs_msb_expr = MakeBinaryExpr(
+        '+', MakeIdentifierExpr(low), MakeUnaryExpr('U', Number(width - 1)));
+    if (net->width >= width) {
+      choose.then_branch.push_back(std::move(inside));
+      all.push_back(std::move(choose));
+    } else {
+      for (auto& one : choose.else_branch) {
+        all.push_back(std::move(one));
+      }
+    }
+    *stmt = Statement{};
+    stmt->kind = StatementKind::kBlock;
+    stmt->block = std::move(all);
+  }
+
+  Module* flat_;
+  std::vector<Net> added_;
+  int count_ = 0;
+};
+
 /// "wire [7:0] w [0:3]; assign w[2] = a;": every element that something drives
 /// is a wire of its own, with all that wires can do, and the array, which can
 /// be read with any index, is a copy of them.
-void SplitWireArrays(Module* flat) {
+std::unique_ptr<Expr> MakeFloating(int width);
+
+void SplitWireArrays(Module* flat, bool four_state) {
   std::unordered_map<std::string, size_t> arrays;
   for (size_t i = 0; i < flat->nets.size(); ++i) {
     if (flat->nets[i].array_size > 0 && flat->nets[i].type != NetType::kReg) {
@@ -6694,6 +6870,49 @@ void SplitWireArrays(Module* flat) {
     }
     assign.lhs = name;
     assign.lhs_elements.clear();
+  }
+  // Elements that nobody drives float.
+  if (four_state) {
+    AlwaysBlock start;
+    start.edge = EdgeKind::kInitial;
+    start.is_decl_init = true;
+    Net counter;
+    counter.type = NetType::kReg;
+    counter.name = "__gpga_held_element";
+    counter.width = 32;
+    for (const auto& entry : arrays) {
+      const Net& array = flat->nets[entry.second];
+      if (array.is_real) {
+        continue;
+      }
+      auto set = [](const std::string& name, std::unique_ptr<Expr> value) {
+        Statement stmt;
+        stmt.kind = StatementKind::kAssign;
+        stmt.assign.lhs = name;
+        stmt.assign.rhs = std::move(value);
+        stmt.assign.nonblocking = false;
+        return stmt;
+      };
+      Statement loop;
+      loop.kind = StatementKind::kWhile;
+      loop.while_condition = MakeBinaryExpr(
+          '<', MakeIdentifierExpr(counter.name),
+          MakeNumberExprWidth(static_cast<uint64_t>(array.array_size), 32));
+      Statement floats = set(array.name, MakeFloating(array.width));
+      floats.assign.lhs_index = MakeIdentifierExpr(counter.name);
+      loop.while_body.push_back(std::move(floats));
+      loop.while_body.push_back(
+          set(counter.name,
+              MakeBinaryExpr('+', MakeIdentifierExpr(counter.name),
+                             MakeNumberExprWidth(1u, 32))));
+      start.statements.push_back(
+          set(counter.name, MakeNumberExprWidth(0u, 32)));
+      start.statements.push_back(std::move(loop));
+    }
+    if (!start.statements.empty()) {
+      flat->nets.push_back(std::move(counter));
+      flat->always_blocks.insert(flat->always_blocks.begin(), std::move(start));
+    }
   }
   // "w[2]" is the wire itself; only other indexes ask the array.
   std::function<void(std::unique_ptr<Expr>*)> direct =
@@ -6941,8 +7160,8 @@ void JoinSwitchedNets(Module* flat) {
     for (int i = 0; i < width; ++i) {
       const Node a{sw.a, sw.a_bit ? bit_of(sw.a_bit) : by_bits ? i : -1};
       const Node b{sw.b, sw.b_bit ? bit_of(sw.b_bit) : by_bits ? i : -1};
-      joined[a].push_back(Edge{b, when});
-      joined[b].push_back(Edge{a, when});
+      joined[a].push_back(Edge{b, when, sw.is_resistive});
+      joined[b].push_back(Edge{a, when, sw.is_resistive});
     }
     nets.insert(sw.a);
     nets.insert(sw.b);
@@ -7165,8 +7384,70 @@ void ForceWires(Module* flat) {
         set(it->second.first, MakeNumberExprWidth(force ? 1u : 0u, 1)));
     *stmt = std::move(both);
   };
+  // The wire itself follows a moment later; a process that asks for it right
+  // after "force" gets the new value.
+  std::function<void(std::unique_ptr<Expr>*)> at_once =
+      [&](std::unique_ptr<Expr>* slot) {
+        Expr* expr = slot->get();
+        if (!expr) {
+          return;
+        }
+        const Expr* name = expr;
+        if ((expr->kind == ExprKind::kSelect ||
+             expr->kind == ExprKind::kIndex) &&
+            expr->base) {
+          name = expr->base.get();
+        }
+        for (auto* part : {&expr->operand, &expr->lhs, &expr->rhs,
+                           &expr->condition, &expr->then_expr,
+                           &expr->else_expr, &expr->index, &expr->lsb_expr,
+                           &expr->msb_expr}) {
+          at_once(part);
+        }
+        for (auto& element : expr->elements) {
+          at_once(&element);
+        }
+        for (auto& arg : expr->call_args) {
+          at_once(&arg);
+        }
+        if (name->kind != ExprKind::kIdentifier) {
+          return;
+        }
+        auto it = forced.find(name->ident);
+        if (it == forced.end()) {
+          return;
+        }
+        const std::string wire = name->ident;
+        auto with = [&](const std::string& other) {
+          auto copy = gpga::CloneExpr(*expr);
+          (name == expr ? copy : copy->base)->ident = other;
+          return copy;
+        };
+        *slot = MakeTernaryExpr(MakeIdentifierExpr(it->second.first),
+                                with(it->second.second),
+                                with(wire + "__gpga_free"));
+      };
+  auto read = [&](Statement* stmt) {
+    for (auto* slot : {&stmt->assign.rhs, &stmt->assign.lhs_index,
+                       &stmt->assign.lhs_lsb_expr, &stmt->condition,
+                       &stmt->while_condition, &stmt->repeat_count,
+                       &stmt->case_expr}) {
+      at_once(slot);
+    }
+    if (stmt->kind == StatementKind::kTaskCall &&
+        stmt->task_name.rfind("$monitor", 0) != 0 &&
+        stmt->task_name.rfind("$strobe", 0) != 0 &&
+        stmt->task_name.rfind("$dump", 0) != 0) {
+      for (auto& arg : stmt->task_args) {
+        at_once(&arg);
+      }
+    }
+  };
   for (auto& block : flat->always_blocks) {
     walk(&block.statements, change);
+    if (block.edge == EdgeKind::kInitial) {
+      walk(&block.statements, read);
+    }
   }
   flat->always_blocks.insert(flat->always_blocks.begin(), std::move(start));
 }
@@ -7788,6 +8069,12 @@ bool InlineModule(const Program& program, const Module& module,
                      "recursive module instantiation detected");
     return false;
   }
+  if (!module.faults.empty()) {
+    for (const auto& fault : module.faults) {
+      diagnostics->Add(Severity::kError, fault);
+    }
+    return false;
+  }
   stack->insert(module.name);
   const int origin_depth =
       static_cast<int>(std::count(hier_prefix.begin(), hier_prefix.end(), '.'));
@@ -7803,6 +8090,28 @@ bool InlineModule(const Program& program, const Module& module,
   }
   for (const auto& event_decl : module.events) {
     local_event_names.insert(event_decl.name);
+  }
+  std::unordered_set<std::string> labels;
+  std::function<void(const std::vector<Statement>&)> find_labels =
+      [&](const std::vector<Statement>& statements) {
+        for (const auto& stmt : statements) {
+          if (!stmt.block_label.empty()) {
+            labels.insert(stmt.block_label);
+          }
+          for (const auto* body :
+               {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+                &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+                &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+                &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+            find_labels(*body);
+          }
+          for (const auto& item : stmt.case_items) {
+            find_labels(item.body);
+          }
+        }
+      };
+  for (const auto& block : module.always_blocks) {
+    find_labels(block.statements);
   }
   std::unordered_set<std::string> instance_names;
   for (const auto& instance : module.instances) {
@@ -7849,12 +8158,15 @@ bool InlineModule(const Program& program, const Module& module,
       }
       return flat;
     }
+    if (ident == kRandomSeed || ident == kUrandomSeed) {
+      return ident;  // one for the whole design
+    }
     auto it = port_map.find(ident);
     if (it != port_map.end()) {
       return it->second.signal;
     }
     if (!prefix.empty() &&
-        (port_names.count(ident) > 0 || local_net_names.count(ident) > 0 ||
+        (port_names.count(ident) > 0 || labels.count(ident) > 0 || local_net_names.count(ident) > 0 ||
          local_event_names.count(ident) > 0)) {
       return prefix + ident;
     }
@@ -7967,6 +8279,12 @@ bool InlineModule(const Program& program, const Module& module,
       (*flat_to_hier)[port.name] = hier_prefix + "." + port.name;
     }
     for (const auto& net : module.nets) {
+      if (net.name == kRandomSeed || net.name == kUrandomSeed) {
+        if (net_names->insert(net.name).second) {
+          out->nets.push_back(net);
+        }
+        continue;
+      }
       int width = net.width;
       if (!ResolveRangeWidth(net.width, net.msb_expr, net.lsb_expr, params,
                              module, &width, diagnostics,
@@ -8041,6 +8359,12 @@ bool InlineModule(const Program& program, const Module& module,
       }
     }
     for (const auto& net : module.nets) {
+      if (net.name == kRandomSeed || net.name == kUrandomSeed) {
+        if (net_names->insert(net.name).second) {
+          out->nets.push_back(net);
+        }
+        continue;
+      }
       int width = net.width;
       if (!ResolveRangeWidth(net.width, net.msb_expr, net.lsb_expr, params,
                              module, &width, diagnostics,
@@ -8172,6 +8496,7 @@ bool InlineModule(const Program& program, const Module& module,
     flattened.strength0 = sw.strength0;
     flattened.strength1 = sw.strength1;
     flattened.has_strength = sw.has_strength;
+    flattened.is_resistive = sw.is_resistive;
     if (sw.control) {
       flattened.control = CloneExprWithParams(*sw.control, rename, params,
                                               &module, diagnostics, nullptr);
@@ -9725,6 +10050,50 @@ class DelayLowering {
 
 /// $displayh, $writeo, $fstrobeb, ...: the plain task, with a format of its own
 /// in front of every value that no format asks for.
+/// $display("%d", "A") shows 65: a text that is asked for as a number is one.
+void TextsAsNumbers(std::vector<std::unique_ptr<Expr>>* args, size_t first) {
+  std::vector<char> asked;
+  size_t next = 0;
+  for (size_t i = first; i < args->size(); ++i) {
+    std::unique_ptr<Expr>& arg = (*args)[i];
+    if (next < asked.size()) {
+      const char kind = static_cast<char>(std::tolower(asked[next++]));
+      if (!arg || arg->kind != ExprKind::kString || kind == 's' ||
+          arg->string_value.empty()) {
+        continue;
+      }
+      auto all = std::make_unique<Expr>();
+      all->kind = ExprKind::kConcat;
+      for (const char letter : arg->string_value) {
+        auto byte =
+            MakeNumberExprWidth(static_cast<unsigned char>(letter), 8);
+        byte->has_base = true;
+        all->elements.push_back(std::move(byte));
+      }
+      arg = std::move(all);
+      continue;
+    }
+    if (!arg || arg->kind != ExprKind::kString) {
+      continue;
+    }
+    asked.clear();
+    next = 0;
+    const std::string& text = arg->string_value;
+    for (size_t c = 0; c < text.size(); ++c) {
+      if (text[c] != '%') {
+        continue;
+      }
+      do {
+        ++c;
+      } while (c < text.size() && (std::isdigit(text[c]) != 0 ||
+                                   text[c] == '.' || text[c] == '-'));
+      if (c < text.size() && std::strchr("%mMlL", text[c]) == nullptr) {
+        asked.push_back(text[c]);
+      }
+    }
+  }
+}
+
 void LowerDisplayRadix(std::vector<Statement>* statements) {
   static const std::unordered_set<std::string> kTasks = {
       "$display", "$write", "$strobe", "$monitor",
@@ -9766,6 +10135,9 @@ void LowerDisplayRadix(std::vector<Statement>* statements) {
       }
       stmt.task_args = std::move(args);
       stmt.task_name.pop_back();
+    }
+    if (stmt.kind == StatementKind::kTaskCall && kTasks.count(name) > 0) {
+      TextsAsNumbers(&stmt.task_args, name[1] == 'f' ? 1u : 0u);
     }
     for (auto& item : stmt.case_items) {
       LowerDisplayRadix(&item.body);
@@ -9904,6 +10276,201 @@ class HeldValues {
     both.block.push_back(std::move(keep));
     both.block.push_back(std::move(*stmt));
     *stmt = std::move(both);
+  }
+
+  Module* flat_;
+  std::vector<Net> nets_;
+};
+
+/// "m[i][3:0] <= #2 a;": the queue of delayed values has one number for the
+/// place, so that counts bits through the whole array. It holds 64 bits of a
+/// value, so wider ones go in pieces.
+class DelayedParts {
+ public:
+  explicit DelayedParts(Module* flat) : flat_(flat) {}
+
+  void Run() {
+    for (auto& block : flat_->always_blocks) {
+      Visit(&block.statements);
+    }
+    for (auto& net : nets_) {
+      flat_->nets.push_back(std::move(net));
+    }
+  }
+
+ private:
+  using ExprPtr = std::unique_ptr<Expr>;
+
+  void Visit(std::vector<Statement>* statements) {
+    for (auto& stmt : *statements) {
+      for (auto* body :
+           {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+            &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+            &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+            &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+        Visit(body);
+      }
+      for (auto& item : stmt.case_items) {
+        Visit(&item.body);
+      }
+      if (stmt.kind == StatementKind::kAssign && stmt.assign.delay &&
+          stmt.assign.nonblocking && stmt.assign.rhs) {
+        Split(&stmt);
+      }
+    }
+  }
+
+  static ExprPtr Word(uint64_t value) { return MakeNumberExprWidth(value, 32); }
+  static ExprPtr Unsigned(const Expr& value) {
+    return MakeCastExpr(gpga::CloneExpr(value), 32, false);
+  }
+
+  /// A register of more than 64 bits.
+  void SplitPlain(Statement* stmt) {
+    SequentialAssign& assign = stmt->assign;
+    if (assign.lhs_index) {
+      return;
+    }
+    int width = SignalWidth(*flat_, assign.lhs);
+    int low = 0;
+    if (assign.lhs_indexed_range) {
+      width = assign.lhs_indexed_width;
+    } else if (assign.lhs_has_range) {
+      width = std::abs(assign.lhs_msb - assign.lhs_lsb) + 1;
+      low = std::min(assign.lhs_msb, assign.lhs_lsb);
+    }
+    if (width <= 64) {
+      return;
+    }
+    std::vector<Statement> all;
+    const std::string held = Hold(std::move(assign.rhs), width, &all);
+    for (int from = 0; from < width; from += 64) {
+      const int bits = std::min(64, width - from);
+      Statement piece;
+      piece.kind = StatementKind::kAssign;
+      piece.assign.lhs = assign.lhs;
+      piece.assign.nonblocking = true;
+      piece.assign.is_inertial = assign.is_inertial;
+      piece.assign.delay = gpga::CloneExpr(*assign.delay);
+      piece.assign.lhs_has_range = true;
+      if (assign.lhs_indexed_range) {
+        piece.assign.lhs_indexed_range = true;
+        piece.assign.lhs_indexed_width = bits;
+        piece.assign.lhs_lsb_expr =
+            MakeBinaryExpr('+', Unsigned(*assign.lhs_lsb_expr),
+                           Word(static_cast<uint64_t>(from)));
+      } else {
+        piece.assign.lhs_msb = low + from + bits - 1;
+        piece.assign.lhs_lsb = low + from;
+      }
+      piece.assign.rhs = Piece(held, from, bits);
+      all.push_back(std::move(piece));
+    }
+    Statement block;
+    block.kind = StatementKind::kBlock;
+    block.block = std::move(all);
+    *stmt = std::move(block);
+  }
+
+  std::string Hold(ExprPtr value, int width, std::vector<Statement>* out) {
+    Net whole;
+    whole.type = NetType::kReg;
+    whole.name = "__gpga_held_late" + std::to_string(nets_.size());
+    whole.width = width;
+    const std::string name = whole.name;
+    nets_.push_back(std::move(whole));
+    Statement keep;
+    keep.kind = StatementKind::kAssign;
+    keep.assign.lhs = name;
+    keep.assign.rhs = std::move(value);
+    keep.assign.nonblocking = false;
+    out->push_back(std::move(keep));
+    return name;
+  }
+
+  static ExprPtr Piece(const std::string& held, int from, int bits) {
+    auto piece =
+        MakeRangeSelectExpr(MakeIdentifierExpr(held), from + bits - 1, from);
+    piece->has_range = bits > 1;
+    return piece;
+  }
+
+  void Split(Statement* stmt) {
+    SequentialAssign& assign = stmt->assign;
+    const Net* net = FindNet(*flat_, assign.lhs);
+    if (!net || net->array_size <= 0) {
+      if (!SignalIsReal(*flat_, assign.lhs)) {
+        SplitPlain(stmt);
+      }
+      return;
+    }
+    if (net->is_real || !assign.lhs_index || !assign.lhs_indices.empty()) {
+      return;
+    }
+    const int element = net->width;
+    const bool part = assign.lhs_has_range || assign.lhs_indexed_range;
+    if (!part && element <= 64) {
+      return;
+    }
+    int width = element;
+    ExprPtr low = Word(0);
+    if (assign.lhs_indexed_range) {
+      width = assign.lhs_indexed_width;
+      if (!assign.lhs_lsb_expr) {
+        return;
+      }
+      low = Unsigned(*assign.lhs_lsb_expr);
+    } else if (assign.lhs_has_range) {
+      width = std::abs(assign.lhs_msb - assign.lhs_lsb) + 1;
+      low = Word(static_cast<uint64_t>(
+          std::max(0, std::min(assign.lhs_msb, assign.lhs_lsb))));
+    }
+    if (width <= 0 || width > element) {
+      return;
+    }
+    const ExprPtr index = Unsigned(*assign.lhs_index);
+    const uint64_t size = static_cast<uint64_t>(net->array_size);
+    auto place = [&](int offset) {
+      auto here = MakeBinaryExpr(
+          'A',
+          MakeBinaryExpr('<', gpga::CloneExpr(*index), Word(size)),
+          MakeBinaryExpr('L', gpga::CloneExpr(*low),
+                         Word(static_cast<uint64_t>(element - width))));
+      auto bit = MakeBinaryExpr(
+          '+',
+          MakeBinaryExpr('*', gpga::CloneExpr(*index),
+                         Word(static_cast<uint64_t>(element))),
+          MakeBinaryExpr('+', gpga::CloneExpr(*low),
+                         Word(static_cast<uint64_t>(offset))));
+      return MakeTernaryExpr(std::move(here), std::move(bit), Word(~0u));
+    };
+    std::vector<Statement> all;
+    std::string held;
+    if (width > 64) {
+      held = Hold(std::move(assign.rhs), width, &all);
+    }
+    for (int from = 0; from < width; from += 64) {
+      const int bits = std::min(64, width - from);
+      Statement piece;
+      piece.kind = StatementKind::kAssign;
+      piece.assign.lhs = assign.lhs;
+      piece.assign.nonblocking = true;
+      piece.assign.is_inertial = assign.is_inertial;
+      piece.assign.delay = gpga::CloneExpr(*assign.delay);
+      piece.assign.lhs_index = place(from);
+      piece.assign.lhs_part_width = bits;
+      piece.assign.rhs = held.empty() ? std::move(assign.rhs)
+                                      : Piece(held, from, bits);
+      all.push_back(std::move(piece));
+    }
+    if (all.size() == 1) {
+      *stmt = std::move(all.front());
+      return;
+    }
+    Statement block;
+    block.kind = StatementKind::kBlock;
+    block.block = std::move(all);
+    *stmt = std::move(block);
   }
 
   Module* flat_;
@@ -10296,6 +10863,8 @@ return IsRealCall(expr.ident);
         const Function* func = FindFunction(*module_, expr.ident);
         return func && func->is_signed;
       }
+      case ExprKind::kIndex:
+        return IsSignedElement(expr, *module_);
       default:
         return false;
     }
@@ -10405,6 +10974,11 @@ return IsRealCall(expr.ident);
       return;
     }
     Inside(expr);
+    if ((*expr)->kind == ExprKind::kNumber && !Signed(**expr) &&
+        Width(**expr) < width && (width <= 64 || (*expr)->is_unsized)) {
+      Widen(expr, Width(**expr), width, false);  // 'hx fills up with x
+      return;
+    }
     // The generators fill up with zeros by themselves.
     if ((*expr)->kind == ExprKind::kString || !Signed(**expr)) {
       return;
@@ -10420,6 +10994,28 @@ return IsRealCall(expr.ident);
   void Push(std::unique_ptr<Expr>* expr, int width, bool is_signed) {
     Expr& node = **expr;
     const bool drop_sign = !is_signed && Signed(node);
+    if (node.kind == ExprKind::kBinary && node.op == 'p' &&
+        !Signed(*node.lhs) && Signed(*node.rhs)) {
+      // The base has no sign, the exponent has one of its own.
+      auto base = [&] { return gpga::CloneExpr(*node.lhs); };
+      const int bits = std::max(Width(*node.lhs), 1);
+      auto constant = [&](uint64_t value) {
+        return MakeNumberExprWidth(value, std::min(bits, 64));
+      };
+      auto below = MakeBinaryExpr('<', gpga::CloneExpr(*node.rhs),
+                                  MakeNumberExprSignedWidth(0, 32));
+      auto inverse = MakeTernaryExpr(
+          MakeBinaryExpr('E', base(), constant(1)), constant(1),
+          MakeTernaryExpr(MakeBinaryExpr('E', base(), constant(0)),
+                          MakeAllXExpr(bits), constant(0)));
+      auto usual = MakeBinaryExpr('p', std::move(node.lhs),
+                                  MakeUnaryExpr('U', std::move(node.rhs)));
+      node.kind = ExprKind::kTernary;
+      node.op = 0;
+      node.condition = std::move(below);
+      node.then_expr = std::move(inverse);
+      node.else_expr = std::move(usual);
+    }
     std::vector<std::unique_ptr<Expr>*> operands;
     if (node.kind == ExprKind::kUnary) {
       operands = {&node.operand};
@@ -10524,6 +11120,28 @@ return IsRealCall(expr.ident);
       *expr = MakeUnaryExpr('S', call("$rtoi", std::move(*expr)));
       return;
     }
+    if (width > 64) {
+      // Each 32 bits: floor(v / 2^low) without what lies above them.
+      auto all = std::make_unique<Expr>();
+      all->kind = ExprKind::kConcat;
+      auto from = [&](int low) {
+        return call("$floor",
+                    MakeBinaryExpr('/', gpga::CloneExpr(**expr),
+                                   MakeRealExpr(std::ldexp(1.0, low))));
+      };
+      for (int low = ((width - 1) / 32) * 32; low >= 0; low -= 32) {
+        auto piece = call(
+            "$rtoi",
+            MakeBinaryExpr('-', from(low),
+                           MakeBinaryExpr('*', from(low + 32),
+                                          MakeRealExpr(4294967296.0))));
+        const int bits = std::min(32, width - low);
+        all->elements.push_back(bits == 32 ? std::move(piece)
+                                           : Low(std::move(piece), bits - 1, 0));
+      }
+      *expr = MakeUnaryExpr('S', std::move(all));
+      return;
+    }
     auto step = std::make_unique<Expr>();
     step->kind = ExprKind::kNumber;
     step->is_real_literal = true;
@@ -10537,14 +11155,46 @@ return IsRealCall(expr.ident);
                                                std::move(step)))));
     both->elements.push_back(call("$rtoi", std::move(*expr)));
     *expr = MakeUnaryExpr('S', std::move(both));
-    if (width > 64) {
-      Widen(expr, 64, width, true);
+  }
+
+  /// More than 64 bits: piece by piece, each times its power of two.
+  void WideAsReal(std::unique_ptr<Expr>* expr) {
+    const int width = Width(**expr);
+    auto sum = [&](const Expr& value) {
+      std::unique_ptr<Expr> all;
+      for (int low = 0; low < width; low += 64) {
+        const int high = std::min(low + 63, width - 1);
+        auto piece = MakeRangeSelectExpr(
+            MakeCastExpr(gpga::CloneExpr(value), width, false), high, low);
+        piece->has_range = high > low;
+        auto part = MakeBinaryExpr('*', std::move(piece),
+                                   MakeRealExpr(std::ldexp(1.0, low)));
+        all = all ? MakeBinaryExpr('+', std::move(part), std::move(all))
+                  : std::move(part);
+      }
+      return all;
+    };
+    if (!Signed(**expr)) {
+      *expr = sum(**expr);
+      return;
     }
+    auto sign = MakeRangeSelectExpr(
+        MakeCastExpr(gpga::CloneExpr(**expr), width, false), width - 1,
+        width - 1);
+    sign->has_range = false;
+    auto minus = MakeUnaryExpr('-', gpga::CloneExpr(**expr));
+    *expr = MakeTernaryExpr(std::move(sign),
+                            MakeUnaryExpr('-', sum(*minus)), sum(**expr));
   }
 
   /// A value that a real operator or variable takes.
   void AsReal(std::unique_ptr<Expr>* expr) {
     if (!*expr) {
+      return;
+    }
+    if (!Real(**expr) && Width(**expr) > 64) {
+      WideAsReal(expr);
+      Size(expr, 0);
       return;
     }
     if (Real(**expr) || !Signed(**expr)) {
@@ -10682,7 +11332,9 @@ return IsRealCall(expr.ident);
   void SizeAssign(SequentialAssign* assign) {
     const Signal target = Find(assign->lhs);
     int width = target.width;
-    if (assign->lhs_indexed_range) {
+    if (assign->lhs_part_width > 0) {
+      width = assign->lhs_part_width;
+    } else if (assign->lhs_indexed_range) {
       width = assign->lhs_indexed_width;
     } else if (assign->lhs_has_range) {
       width = std::abs(assign->lhs_msb - assign->lhs_lsb) + 1;
@@ -10736,7 +11388,58 @@ return IsRealCall(expr.ident);
     }
   }
 
+  /// posedge and negedge of a vector are those of its lowest bit.
+  void SizeEvent(std::unique_ptr<Expr>* expr, EventEdgeKind edge) {
+    Size(expr, 0);
+    if (*expr && edge != EventEdgeKind::kAny && !Real(**expr) &&
+        Width(**expr) > 1) {
+      *expr = Low(std::move(*expr), 0, 0);
+    }
+  }
+
+  /// "case (r) 1: a; 2.5: b;" with a real number somewhere: as a row of ifs.
+  void RealCase(Statement* stmt) {
+    if (stmt->kind != StatementKind::kCase || !stmt->case_expr) {
+      return;
+    }
+    bool real = Real(*stmt->case_expr);
+    for (const auto& item : stmt->case_items) {
+      for (const auto& label : item.labels) {
+        real = real || (label && Real(*label));
+      }
+    }
+    if (!real) {
+      return;
+    }
+    std::vector<Statement> rest = std::move(stmt->default_branch);
+    for (size_t i = stmt->case_items.size(); i-- > 0;) {
+      CaseItem& item = stmt->case_items[i];
+      std::unique_ptr<Expr> any;
+      for (auto& label : item.labels) {
+        auto same = MakeBinaryExpr('E', gpga::CloneExpr(*stmt->case_expr),
+                                   std::move(label));
+        any = any ? MakeBinaryExpr('O', std::move(any), std::move(same))
+                  : std::move(same);
+      }
+      if (!any) {
+        continue;
+      }
+      Statement choose;
+      choose.kind = StatementKind::kIf;
+      choose.condition = std::move(any);
+      choose.then_branch = std::move(item.body);
+      choose.else_branch = std::move(rest);
+      rest.clear();
+      rest.push_back(std::move(choose));
+    }
+    Statement block;
+    block.kind = StatementKind::kBlock;
+    block.block = std::move(rest);
+    *stmt = std::move(block);
+  }
+
   void SizeStatement(Statement* stmt) {
+    RealCase(stmt);
     SizeAssign(&stmt->assign);
     Size(&stmt->for_init_rhs, Find(stmt->for_init_lhs).width);
     Size(&stmt->for_condition, 0);
@@ -10744,9 +11447,9 @@ return IsRealCall(expr.ident);
     Size(&stmt->while_condition, 0);
     Size(&stmt->repeat_count, 0);
     Size(&stmt->delay, 0);
-    Size(&stmt->event_expr, 0);
+    SizeEvent(&stmt->event_expr, stmt->event_edge);
     for (auto& item : stmt->event_items) {
-      Size(&item.expr, 0);
+      SizeEvent(&item.expr, item.edge);
     }
     Size(&stmt->wait_condition, 0);
     Size(&stmt->condition, 0);
@@ -11008,6 +11711,23 @@ bool Elaborate(const Program& program, const std::string& top_name,
     return false;
   }
 
+  AlwaysBlock seeds;
+  seeds.edge = EdgeKind::kInitial;
+  seeds.is_decl_init = true;
+  for (const auto& net : flat.nets) {
+    if (net.name == kRandomSeed || net.name == kUrandomSeed) {
+      Statement zero;
+      zero.kind = StatementKind::kAssign;
+      zero.assign.lhs = net.name;
+      zero.assign.rhs = MakeNumberExprWidth(0u, 32);
+      zero.assign.nonblocking = false;
+      seeds.statements.push_back(std::move(zero));
+    }
+  }
+  if (!seeds.statements.empty()) {
+    flat.always_blocks.insert(flat.always_blocks.begin(), std::move(seeds));
+  }
+
   // The scheduler keeps its notes on an array in two words, and the VM takes a
   // size of one for a plain variable: an array of one gets a spare element.
   for (auto& net : flat.nets) {
@@ -11027,7 +11747,7 @@ bool Elaborate(const Program& program, const std::string& top_name,
   if (!ValidateSwitches(flat, diagnostics)) {
     return false;
   }
-  SplitWireArrays(&flat);
+  SplitWireArrays(&flat, enable_4state);
   JoinSwitchedNets(&flat);
   ForceWires(&flat);
   PathDelays(&flat, enable_4state).Run();
@@ -11081,11 +11801,15 @@ bool Elaborate(const Program& program, const std::string& top_name,
   if (verbose_warnings) {
     WarnUndrivenWires(flat, diagnostics, enable_4state);
   }
+  AlwaysAsLoops(&flat);
   OutOfRange(&flat).Run();
+  PartsOverTheEdge(&flat).Run();
   if (enable_4state) {
     FloatUndrivenBits(&flat);
   }
+  DelayedParts(&flat).Run();
   ContextSizer(&flat, enable_4state).Run();
+  g_expressions_are_sized = true;
 
   out_design->top = std::move(flat);
   out_design->flat_to_hier = std::move(flat_to_hier);

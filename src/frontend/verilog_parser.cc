@@ -355,14 +355,31 @@ bool HasUnterminatedStringLiteral(const std::string& text) {
 bool ExpandDefines(const std::string& line,
                    const std::unordered_map<std::string, MacroDef>& defines,
                    const std::string& path, int line_number,
-                   Diagnostics* diagnostics, std::string* out_line) {
+                   Diagnostics* diagnostics, std::string* out_line,
+                   std::vector<std::string> inside = {}) {
   if (!out_line) {
     return false;
   }
   std::string result;
   result.reserve(line.size());
+  bool in_text = false;
   for (size_t i = 0; i < line.size(); ++i) {
-    if (line[i] != '`') {
+    if (line[i] == '\\' && i + 1 < line.size()) {
+      result.push_back(line[i]);
+      if (in_text) {
+        result.push_back(line[++i]);
+      } else {  // an escaped name: anything up to the next space
+        while (i + 1 < line.size() &&
+               !std::isspace(static_cast<unsigned char>(line[i + 1]))) {
+          result.push_back(line[++i]);
+        }
+      }
+      continue;
+    }
+    if (line[i] == '"') {
+      in_text = !in_text;
+    }
+    if (line[i] != '`' || in_text) {
       result.push_back(line[i]);
       continue;
     }
@@ -438,8 +455,13 @@ bool ExpandDefines(const std::string& line,
           current.push_back(ch);
           continue;
         }
-        if (ch == '(') {
+        if (ch == '(' || ch == '{' || ch == '[') {
           ++depth;
+          current.push_back(ch);
+          continue;
+        }
+        if ((ch == '}' || ch == ']') && depth > 1) {
+          --depth;
           current.push_back(ch);
           continue;
         }
@@ -482,7 +504,13 @@ bool ExpandDefines(const std::string& line,
       }
       std::unordered_map<std::string, std::string> arg_map;
       for (size_t arg_index = 0; arg_index < macro.args.size(); ++arg_index) {
-        arg_map[macro.args[arg_index]] = arg_values[arg_index];
+        std::string value = arg_values[arg_index];
+        if (value.find('`') != std::string::npos &&
+            !ExpandDefines(arg_values[arg_index], defines, path, line_number,
+                           diagnostics, &value, inside)) {
+          return false;
+        }
+        arg_map[macro.args[arg_index]] = std::move(value);
       }
       std::string substituted;
       substituted.reserve(expansion.size());
@@ -507,6 +535,28 @@ bool ExpandDefines(const std::string& line,
         }
       }
       expansion = std::move(substituted);
+    }
+    if (expansion.find('`') != std::string::npos) {  // macros in macros
+      if (std::find(inside.begin(), inside.end(), name) != inside.end()) {
+        if (diagnostics) {
+          diagnostics->Add(Severity::kError,
+                           "macro '" + name + "' uses itself",
+                           SourceLocation{path, line_number,
+                                          static_cast<int>(i + 1)});
+        }
+        return false;
+      }
+      // A call as an argument is no use inside: those are expanded first.
+      std::string inner;
+      auto deeper = inside;
+      if (it->second.body.find('`') != std::string::npos) {
+        deeper.push_back(name);
+      }
+      if (!ExpandDefines(expansion, defines, path, line_number, diagnostics,
+                         &inner, std::move(deeper))) {
+        return false;
+      }
+      expansion = std::move(inner);
     }
     result += expansion;
     i = invoke_end - 1;
@@ -1047,11 +1097,163 @@ bool PreprocessVerilogInternal(
   return true;
 }
 
+/// Comments become spaces, and the arguments of a macro that go over several
+/// lines come onto one; every line keeps its number.
+std::string PlainLines(const std::string& input) {
+  std::string text = input;
+  enum { kCode, kText, kName, kLineComment, kComment } state = kCode;
+  bool defining = false;  // its lines go on after "\\", in a comment too
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    const char next = i + 1 < text.size() ? text[i + 1] : '\0';
+    if (ch == '`' && state == kCode && text.compare(i, 7, "`define") == 0) {
+      defining = true;
+    } else if (ch == '\n' && (i == 0 || text[i - 1] != '\\')) {
+      defining = false;
+    }
+    switch (state) {
+      case kCode:
+        if (ch == '"') {
+          state = kText;
+        } else if (ch == '\\' && next != '\n' && next != '\r') {
+          state = kName;
+        } else if (ch == '/' && (next == '/' || next == '*')) {
+          state = next == '/' ? kLineComment : kComment;
+          text[i] = text[i + 1] = ' ';
+          ++i;
+        }
+        break;
+      case kText:
+        if (ch == '\\') {
+          ++i;
+        } else if (ch == '"' || ch == '\n') {
+          state = kCode;
+        }
+        break;
+      case kName:
+        if (std::isspace(static_cast<unsigned char>(ch))) {
+          state = kCode;
+        }
+        break;
+      case kLineComment:
+        if (ch == '\n') {
+          state = kCode;
+        } else if (ch != '\r' && !(defining && ch == '\\' && next == '\n')) {
+          text[i] = ' ';
+        }
+        break;
+      case kComment:
+        if (ch == '*' && next == '/') {
+          text[i] = text[i + 1] = ' ';
+          ++i;
+          state = kCode;
+        } else if (ch != '\n' && ch != '\r') {
+          text[i] = ' ';
+        }
+        break;
+    }
+  }
+  static const std::unordered_set<std::string> directives = {
+      "define", "undef", "ifdef", "ifndef", "elsif", "else", "endif",
+      "include", "timescale", "default_nettype", "resetall", "line",
+      "celldefine", "endcelldefine", "begin_keywords", "end_keywords",
+      "unconnected_drive", "nounconnected_drive", "pragma"};
+  size_t owed = 0;  // line ends that have to come back
+  bool in_text = false;
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (ch == '\n') {
+      out.append(owed + 1u, '\n');
+      owed = 0;
+      in_text = false;
+      continue;
+    }
+    if (in_text && ch == '\\' && i + 1 < text.size() && text[i + 1] != '\n') {
+      out.push_back(ch);
+      out.push_back(text[++i]);
+      continue;
+    }
+    if (ch == '"') {
+      in_text = !in_text;
+    }
+    out.push_back(ch);
+    if (ch != '`' || in_text) {
+      continue;
+    }
+    size_t end = i + 1;
+    while (end < text.size() && IsIdentChar(text[end])) {
+      ++end;
+    }
+    const std::string name = text.substr(i + 1, end - i - 1);
+    if (directives.count(name) > 0) {
+      // A definition may go on after "\\" at the end of a line; to the rest of
+      // the program it is one line.
+      if (name == "define") {
+        size_t j = i + 1;
+        for (; j < text.size() && text[j] != '\n'; ++j) {
+          size_t stop = j + 1;
+          if (text[j] == '\\' && stop < text.size() && text[stop] == '\r') {
+            ++stop;
+          }
+          if (text[j] == '\\' && stop < text.size() && text[stop] == '\n') {
+            out.push_back(' ');
+            ++owed;
+            j = stop;
+          } else {
+            out.push_back(text[j]);
+          }
+        }
+        i = j - 1;
+      }
+      continue;
+    }
+    size_t open = end;
+    while (open < text.size() && (text[open] == ' ' || text[open] == '\t')) {
+      ++open;
+    }
+    if (open >= text.size() || text[open] != '(') {
+      continue;
+    }
+    int depth = 0;
+    bool quoted = false;
+    size_t close = open;
+    size_t lines = 0;
+    for (; close < text.size(); ++close) {
+      const char c = text[close];
+      if (quoted) {
+        if (c == '\\') {
+          ++close;
+        } else if (c == '"') {
+          quoted = false;
+        }
+        continue;
+      }
+      quoted = c == '"';
+      depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+      lines += c == '\n' ? 1u : 0u;
+      if (depth == 0) {
+        break;
+      }
+    }
+    if (lines == 0 || close >= text.size()) {
+      continue;
+    }
+    for (size_t j = i + 1; j <= close; ++j) {
+      out.push_back(text[j] == '\n' || text[j] == '\r' ? ' ' : text[j]);
+    }
+    owed += lines;
+    i = close;
+  }
+  return out;
+}
+
 bool PreprocessVerilog(const std::string& input, const std::string& path,
                        Diagnostics* diagnostics, std::string* out_text,
                        std::vector<DirectiveEvent>* directives) {
   std::unordered_map<std::string, MacroDef> defines;
-  return PreprocessVerilogInternal(input, path, diagnostics, &defines,
+  return PreprocessVerilogInternal(PlainLines(input), path, diagnostics, &defines,
                                    out_text, 0, directives);
 }
 
@@ -1105,6 +1307,7 @@ class Parser {
     std::shared_ptr<Expr> lsb_expr;
     std::vector<ArrayDim> array_dims;
     DriveDelay delay;
+    std::shared_ptr<Expr> init;
   };
 
   struct GenerateAssign {
@@ -1515,7 +1718,7 @@ class Parser {
         if (!ApplyDefparams(&module)) {
           return false;
         }
-        if (!module.parameters.empty()) {
+        if (!module.parameters.empty() || !module.instances.empty()) {
           module.parse_again =
               [start](const std::unordered_map<std::string,
                                                std::shared_ptr<Expr>>& values,
@@ -2541,6 +2744,7 @@ class Parser {
 
   bool IsSwitchPrimitiveKeyword(const std::string& ident) const {
     return ident == "tran" || ident == "tranif1" || ident == "tranif0" ||
+           ident == "rtran" || ident == "rtranif1" || ident == "rtranif0" ||
            ident == "cmos" || ident == "rcmos";
   }
 
@@ -3124,7 +3328,9 @@ class Parser {
     return has_any;
   }
 
-  bool ParseSwitchPrimitive(const std::string& prim, Module* module) {
+  bool ParseSwitchPrimitive(const std::string& name, Module* module) {
+    const bool is_resistive = name[0] == 'r';
+    const std::string prim = is_resistive ? name.substr(1) : name;
     if (!module) {
       return false;
     }
@@ -3144,9 +3350,13 @@ class Parser {
       }
     }
     while (true) {
+      const size_t before = module->switches.size();
       if (!ParseSwitchInstance(prim, strength0, strength1, has_strength,
                                module)) {
         return false;
+      }
+      for (size_t i = before; i < module->switches.size(); ++i) {
+        module->switches[i].is_resistive = is_resistive;
       }
       if (!MatchSymbol(",")) {
         break;
@@ -5313,7 +5523,14 @@ class Parser {
       case StatementKind::kFor:
       case StatementKind::kWhile:
       case StatementKind::kRepeat:
+      case StatementKind::kDisable:
         break;
+      case StatementKind::kTaskCall:
+        if (!out_statement->task_name.empty() &&
+            out_statement->task_name[0] == '$') {
+          break;  // $display and the like take no time
+        }
+        [[fallthrough]];
       default:
         ErrorHere("unsupported statement in function");
         return false;
@@ -7624,7 +7841,7 @@ class Parser {
     if (!out_type) {
       return false;
     }
-    if (MatchKeyword("wire") || MatchKeyword("tri")) {
+    if (MatchKeyword("wire") || MatchKeyword("tri") || MatchKeyword("uwire")) {
       *out_type = NetType::kWire;
       return true;
     }
@@ -7873,6 +8090,13 @@ class Parser {
         return nullptr;
       }
       return CloneExprSimple(*value);
+    }
+    if (Peek().kind == TokenKind::kNumber &&
+        Peek(1).kind == TokenKind::kSymbol && Peek(1).text == "'" &&
+        Peek(1).column > Peek().column + static_cast<int>(Peek().text.size())) {
+      int delay = 0;
+      ConsumeNumber(&delay);  // "#1 'h5": the 1 is not a size
+      return MakeNumberExpr(static_cast<uint64_t>(delay));
     }
     return ParseExpr();
   }
@@ -8338,11 +8562,15 @@ class Parser {
         }
         array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
       }
+      std::shared_ptr<Expr> init;
       if (MatchSymbol("=")) {
-        ErrorHere("initializer not supported in generate declaration");
-        return false;
+        init = ParseExpr();
+        if (!init) {
+          return false;
+        }
       }
       GeneratedNetDecl decl;
+      decl.init = init;
       decl.type = type;
       decl.name = name;
       decl.width = width;
@@ -9284,6 +9512,28 @@ class Parser {
           SetNetDelay(module, name, decl.type,
                       CloneDelayGenerate(decl.delay, ctx.renames, ctx.consts));
           AddImplicitNetDriver(module, name, decl.type);
+          if (decl.init) {
+            auto value = CloneExprGenerate(*decl.init, ctx.renames, ctx.consts);
+            if (decl.type == NetType::kReg) {
+              AlwaysBlock block;
+              block.edge = EdgeKind::kInitial;
+              block.clock = "initial";
+              block.is_decl_init = true;
+              Statement stmt;
+              stmt.kind = StatementKind::kAssign;
+              stmt.assign.lhs = name;
+              stmt.assign.rhs = std::move(value);
+              stmt.assign.nonblocking = false;
+              block.statements.push_back(std::move(stmt));
+              module->always_blocks.push_back(std::move(block));
+            } else {
+              Assign assign;
+              assign.lhs = name;
+              assign.rhs = std::move(value);
+              assign.is_implicit = true;
+              module->assigns.push_back(std::move(assign));
+            }
+          }
           break;
         }
         case GenerateItem::Kind::kAssign: {
@@ -12603,7 +12853,9 @@ class Parser {
   std::unique_ptr<Expr> ParseConditional() {
     auto condition = ParseLogicalOr();
     if (MatchSymbol("?")) {
+      ++open_choices_;  // the next ":" belongs to it
       auto then_expr = ParseExpr();
+      --open_choices_;
       if (!MatchSymbol(":")) {
         ErrorHere("expected ':' in conditional expression");
         return nullptr;
@@ -12616,7 +12868,7 @@ class Parser {
       expr->else_expr = std::move(else_expr);
       return expr;
     }
-    if (PeekSymbol(":") && LooksLikeMinTypMax()) {
+    if (open_choices_ == 0 && PeekSymbol(":") && LooksLikeMinTypMax()) {
       Advance();
       auto typ_expr = ParseLogicalOr();
       if (!typ_expr) {
@@ -13153,7 +13405,9 @@ class Parser {
     } else if (MatchSymbol("'")) {
       expr = ParseBasedLiteral(0);
     } else if (MatchSymbol("(")) {
+      const int outside = std::exchange(open_choices_, 0);
       expr = ParseExpr();
+      open_choices_ = outside;
       if (!MatchSymbol(")")) {
         ErrorHere("expected ')' after expression");
         return nullptr;
@@ -13205,8 +13459,17 @@ class Parser {
         expr = std::move(lit);
         Advance();
       } else {
-        uint64_t size = std::stoull(token);
         Advance();
+        const std::string hex =
+            token.size() > 19 ? HexDigits(token) : std::string();
+        if (hex.size() > 16) {
+          if (PeekSymbol("'")) {
+            ErrorHere("no number is that wide");
+            return nullptr;
+          }
+          return LongDecimal(hex);
+        }
+        uint64_t size = std::stoull(token);
         if (MatchSymbol("'")) {
           expr = ParseBasedLiteral(size);
         } else {
@@ -13489,6 +13752,51 @@ class Parser {
     return concat;
   }
 
+  static std::string HexDigits(const std::string& decimal) {
+    std::vector<uint32_t> words(1, 0u);
+    for (const char digit : decimal) {
+      uint64_t carry = static_cast<uint64_t>(digit - '0');
+      for (auto& word : words) {
+        carry += static_cast<uint64_t>(word) * 10u;
+        word = static_cast<uint32_t>(carry);
+        carry >>= 32u;
+      }
+      if (carry != 0u) {
+        words.push_back(static_cast<uint32_t>(carry));
+      }
+    }
+    std::string out;
+    for (size_t i = words.size() * 8u; i-- > 0;) {
+      const uint32_t digit = (words[i / 8u] >> (4u * (i % 8u))) & 15u;
+      if (digit != 0u || !out.empty() || i == 0) {
+        out.push_back("0123456789abcdef"[digit]);
+      }
+    }
+    return out;
+  }
+
+  /// A plain number of more than 64 bits, given in hexadecimal digits; it has a
+  /// sign, so there is a zero above it.
+  std::unique_ptr<Expr> LongDecimal(std::string hex) {
+    hex.insert(0, 16u - hex.size() % 16u, '0');
+    auto all = std::make_unique<Expr>();
+    all->kind = ExprKind::kConcat;
+    for (size_t at = 0; at < hex.size(); at += 16u) {
+      auto part = MakeNumberExpr(std::stoull(hex.substr(at, 16), nullptr, 16));
+      part->has_base = true;
+      part->base_char = 'h';
+      part->has_width = true;
+      part->number_width = 64;
+      part->is_signed = false;
+      all->elements.push_back(std::move(part));
+    }
+    auto whole = std::make_unique<Expr>();
+    whole->kind = ExprKind::kUnary;
+    whole->unary_op = 'S';
+    whole->operand = std::move(all);
+    return whole;
+  }
+
   std::unique_ptr<Expr> ParseBasedLiteral(uint64_t size) {
     const bool is_unsized = (size == 0);
     if (Peek().kind != TokenKind::kIdentifier &&
@@ -13590,6 +13898,14 @@ class Parser {
         ErrorHere("unsupported base in literal");
         return nullptr;
     }
+    if (base_char == 'd' && (size > 64 || cleaned.size() > 19) &&
+        cleaned.find_first_not_of("0123456789") == std::string::npos) {
+      // More than 64 bits: the same number in hexadecimal digits.
+      cleaned = HexDigits(cleaned);
+      base_char = 'h';
+      base = 16;
+      bits_per_digit = 4;
+    }
     std::string normalized = cleaned;
     if (base_char != 'd' && bits_per_digit > 0) {
       const size_t digit_count = normalized.size();
@@ -13635,6 +13951,34 @@ class Parser {
     if (has_xz && !options_.enable_4state) {
       ErrorHere("x/z literals require --4state");
       return nullptr;
+    }
+    if (has_xz && base_char == 'd' && normalized.size() == 1) {
+      // "8'dx": one digit stands for all bits.
+      const bool is_x = normalized[0] == 'x' || normalized[0] == 'X';
+      const int width = is_unsized ? 32 : static_cast<int>(size);
+      auto bit = MakeNumberExpr(0u);
+      (is_x ? bit->x_bits : bit->z_bits) =
+          width >= 64 ? ~0ull : (1ull << width) - 1u;
+      bit->has_base = true;
+      bit->base_char = 'b';
+      bit->has_width = true;
+      bit->number_width = std::min(width, 64);
+      bit->is_signed = is_signed || is_unsized;
+      bit->is_unsized = is_unsized;
+      if (width <= 64) {
+        return bit;
+      }
+      auto one = MakeNumberExpr(0u);
+      (is_x ? one->x_bits : one->z_bits) = 1u;
+      one->has_base = true;
+      one->base_char = 'b';
+      one->has_width = true;
+      one->number_width = 1;
+      auto all = std::make_unique<Expr>();
+      all->kind = ExprKind::kConcat;
+      all->repeat = width;
+      all->elements.push_back(std::move(one));
+      return all;
     }
     if (has_xz && base_char == 'd') {
       ErrorHere("x/z digits not allowed in decimal literal");
@@ -13741,6 +14085,13 @@ class Parser {
           concat->elements.push_back(make_chunk(chunk, chunk_bits));
           pos += len;
         }
+        if (is_signed) {
+          auto whole = std::make_unique<Expr>();
+          whole->kind = ExprKind::kUnary;
+          whole->unary_op = 'S';
+          whole->operand = std::move(concat);
+          return whole;
+        }
         return concat;
       }
     }
@@ -13825,7 +14176,7 @@ class Parser {
     expr->has_base = true;
     expr->base_char = base_char;
     expr->is_unsized = is_unsized;
-    expr->is_signed = is_signed || is_unsized;
+    expr->is_signed = is_signed;
     if (size > 0) {
       expr->has_width = true;
       expr->number_width = static_cast<int>(size);
@@ -14180,6 +14531,7 @@ class Parser {
   GenvarScope current_genvars_;
   Module* current_module_ = nullptr;
   const Function* current_function_ = nullptr;
+  int open_choices_ = 0;
   std::unordered_map<std::string, std::string> current_texts_;
   std::vector<LocalScope> local_scopes_;
   std::vector<std::string>* local_names_ = nullptr;

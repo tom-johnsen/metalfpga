@@ -1,0 +1,1 @@
+module t_net_wa; real tmp; function f; input [31:0] p; real tmp; begin tmp = p * 0.5; f = p[0]; end endfunction reg b; initial begin tmp = 1.0; b = f(3); $display("n %b %f %f %0d", b, tmp, f.tmp, f.p); end endmodule

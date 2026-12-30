@@ -10,6 +10,7 @@
 #include <limits>
 #include <queue>
 #include <sstream>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,6 +49,16 @@ class ConditionalStringBuf final : public std::stringbuf {
 
 std::string MslName(const std::string& name) {
   return MslMangleIdentifier(name);
+}
+
+/// Two values of `width` bits are the same (2-state).
+std::string SameValue(const std::string& lhs, const std::string& rhs,
+                      int width) {
+  if (width > 64) {
+    return "gpga_wide_eq_" + std::to_string(width) + "(" + lhs + ", " + rhs +
+           ")";
+  }
+  return "(" + lhs + " == " + rhs + ")";
 }
 
 std::string MslNameWithSuffix(const std::string& name, const char* suffix) {
@@ -118,6 +129,7 @@ SequentialAssign CloneSequentialAssign(const SequentialAssign& assign) {
   out.lhs_indexed_range = assign.lhs_indexed_range;
   out.lhs_indexed_desc = assign.lhs_indexed_desc;
   out.lhs_indexed_width = assign.lhs_indexed_width;
+  out.lhs_part_width = assign.lhs_part_width;
   out.lhs_msb = assign.lhs_msb;
   out.lhs_lsb = assign.lhs_lsb;
   out.nonblocking = assign.nonblocking;
@@ -368,6 +380,7 @@ SequentialAssign CloneSequentialAssignSubst(const SequentialAssign& assign,
   out.lhs_indexed_range = assign.lhs_indexed_range;
   out.lhs_indexed_desc = assign.lhs_indexed_desc;
   out.lhs_indexed_width = assign.lhs_indexed_width;
+  out.lhs_part_width = assign.lhs_part_width;
   out.lhs_msb = assign.lhs_msb;
   out.lhs_lsb = assign.lhs_lsb;
   out.nonblocking = assign.nonblocking;
@@ -2364,8 +2377,9 @@ bool ExprSigned(const Expr& expr, const Module& module) {
       const Function* func = FindFunction(module, expr.ident);
       return func ? func->is_signed : false;
     }
-    case ExprKind::kSelect:
     case ExprKind::kIndex:
+      return IsSignedElement(expr, module);
+    case ExprKind::kSelect:
     case ExprKind::kConcat:
       return false;
   }
@@ -3482,7 +3496,7 @@ void CollectWideWidthsInfo(const Statement& stmt, const Module& module,
   }
   if (stmt.kind == StatementKind::kTaskCall) {
     for (const auto& arg : stmt.task_args) {
-      if (arg) {
+      if (arg && arg->kind != ExprKind::kString) {  // the host has texts
         CollectWideWidthsExpr(*arg, module, widths);
       }
     }
@@ -6092,6 +6106,13 @@ std::string EmitExpr(const Expr& expr, const Module& module,
         }
         return func + "(" + lhs_ext + ", " + rhs_ext + ")";
       }
+      if (signed_op && (expr.op == '+' || expr.op == '-' || expr.op == '*')) {
+        // The bits are the same, and Metal's compiler takes it that signed
+        // numbers never overflow.
+        const std::string cast = UnsignedCastForWidth(target_width);
+        lhs_ext = cast + "(" + lhs_ext + ")";
+        rhs_ext = cast + "(" + rhs_ext + ")";
+      }
       std::string raw =
           "(" + lhs_ext + " " + BinaryOpString(expr.op) + " " + rhs_ext + ")";
       return ResultForWidth(raw, target_width);
@@ -8224,6 +8245,10 @@ bool EmitSchedulerVmCondExpr(const Expr& expr, SchedulerVmExprEmitContext* ctx,
           static_cast<uint32_t>(std::max(lhs_width, rhs_width));
       bool signed_op = ExprSigned(*expr.lhs, *ctx->module) &&
                        ExprSigned(*expr.rhs, *ctx->module);
+      // An integer that is compared with a real becomes one, with its sign.
+      const bool mixed = signed_op &&
+                         ExprIsRealValue(*expr.lhs, *ctx->module) !=
+                             ExprIsRealValue(*expr.rhs, *ctx->module);
       if (expr.op == 'A' || expr.op == 'O') {
         op = (expr.op == 'A') ? SchedulerVmExprBinaryOp::kLogAnd
                               : SchedulerVmExprBinaryOp::kLogOr;
@@ -8244,19 +8269,19 @@ bool EmitSchedulerVmCondExpr(const Expr& expr, SchedulerVmExprEmitContext* ctx,
       } else if (expr.op == 'E' || expr.op == 'W') {
         op = SchedulerVmExprBinaryOp::kEq;
         result_width = 1u;
-        signed_op = false;
+        signed_op = mixed;
       } else if (expr.op == 'N' || expr.op == 'w') {
         op = SchedulerVmExprBinaryOp::kNeq;
         result_width = 1u;
-        signed_op = false;
+        signed_op = mixed;
       } else if (expr.op == 'C') {
         op = SchedulerVmExprBinaryOp::kCaseEq;
         result_width = 1u;
-        signed_op = false;
+        signed_op = mixed;
       } else if (expr.op == 'c') {
         op = SchedulerVmExprBinaryOp::kCaseNeq;
         result_width = 1u;
-        signed_op = false;
+        signed_op = mixed;
       } else if (expr.op == 'Z') {
         op = SchedulerVmExprBinaryOp::kCaseZ;
         result_width = 1u;
@@ -10789,6 +10814,16 @@ bool EmitSchedulerVmStatements(const Statement& stmt,
           }
         }
       }
+      for (const auto& parent : *context.fork_child_labels) {
+        auto label_it = parent.second.find(target);
+        if (label_it != parent.second.end()) {
+          emitter->Emit(SchedulerVmOp::kDisable,
+                        static_cast<uint32_t>(
+                            SchedulerVmDisableKind::kChildProc));
+          emitter->EmitWord(label_it->second);
+          return true;
+        }
+      }
       auto global_it = context.global_block_targets->find(target);
       if (global_it != context.global_block_targets->end()) {
         if (!context.cross_patches) {
@@ -11295,10 +11330,7 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       return;
     }
     if (stmt.kind == StatementKind::kFork) {
-      for (const auto& inner : stmt.fork_branches) {
-        collect_block_labels(inner, emitter, labels);
-      }
-      return;
+      return;  // each branch is a process with labels of its own
     }
     if (stmt.kind == StatementKind::kCase) {
       for (const auto& item : stmt.case_items) {
@@ -11730,6 +11762,7 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
     int range_lsb = 0;
     int array_size = 0;
     int element_width = 0;
+    bool is_part = false;  ///< Some bits of an array element.
   };
   std::vector<DelayAssignInfo> delay_assign_infos;
   delay_assign_infos.resize(delay_assign_ids.size());
@@ -11766,7 +11799,10 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       info.is_array = is_array;
       info.element_width = element_width;
       info.array_size = array_size;
-      if (is_array) {
+      if (is_array && stmt.assign.lhs_part_width > 0) {
+        info.is_part = true;
+        info.width = stmt.assign.lhs_part_width;
+      } else if (is_array) {
         info.width = element_width;
       } else if (stmt.assign.lhs_index) {
         info.is_bit_select = true;
@@ -13068,6 +13104,26 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
   const bool four_state = options.four_state;
   ConditionalStringBuf out_buf;
   std::ostream out(&out_buf);
+  // "disable b;" may stand in a process before the one that b is in. Then its
+  // number and the place where b ends are filled in at the end.
+  std::map<std::string, std::pair<int, int>> block_ends;
+  auto finished_text = [&]() -> std::string {
+    std::string text = out_buf.str();
+    size_t from = 0;
+    std::string whole;
+    for (size_t at = 0; (at = text.find("@end_", from)) != std::string::npos;) {
+      const size_t stop = text.find('@', at + 1);
+      const std::string label = text.substr(at + 9, stop - at - 9);
+      const auto& place = block_ends[label];
+      whole.append(text, from, at - from);
+      whole += std::to_string(text.compare(at + 5, 4, "pid:") == 0
+                                  ? place.first
+                                  : place.second);
+      from = stop + 1;
+    }
+    whole.append(text, from, std::string::npos);
+    return whole;
+  };
   out << "#include <metal_stdlib>\n";
   out << "using namespace metal;\n\n";
   if (options.four_state) {
@@ -20171,6 +20227,30 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           }
         };
 
+        std::unordered_set<std::string> all_block_labels;
+        for_each_proc_stmt([&](const Statement& stmt) {
+          std::function<void(const Statement&)> look = [&](const Statement& each) {
+            if (!each.block_label.empty()) {
+              all_block_labels.insert(each.block_label);
+            }
+            for (const auto* body :
+                 {&each.for_body, &each.while_body, &each.repeat_body,
+                  &each.delay_body, &each.event_body, &each.wait_body,
+                  &each.forever_body, &each.then_branch, &each.else_branch,
+                  &each.block, &each.default_branch}) {
+              for (const auto& inner : *body) {
+                look(inner);
+              }
+            }
+            for (const auto& item : each.case_items) {
+              for (const auto& inner : item.body) {
+                look(inner);
+              }
+            }
+          };
+          look(stmt);
+        });
+
         std::unordered_set<std::string> force_targets;
         std::unordered_set<std::string> passign_targets;
         std::vector<const Statement*> force_stmts;
@@ -20731,6 +20811,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           int range_lsb = 0;
           int array_size = 0;
           int element_width = 0;
+          bool is_part = false;  ///< Some bits of an array element.
         };
 
         std::unordered_map<const Statement*, uint32_t> delay_assign_ids;
@@ -20765,7 +20846,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             info.is_array = is_array;
             info.element_width = element_width;
             info.array_size = array_size;
-            if (is_array) {
+            if (is_array && stmt.assign.lhs_part_width > 0) {
+              info.is_part = true;
+              info.width = stmt.assign.lhs_part_width;
+            } else if (is_array) {
               info.width = element_width;
             } else if (stmt.assign.lhs_index) {
               info.is_bit_select = true;
@@ -23113,13 +23197,20 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             std::string target_val;
             std::string target_xz;
             if (info.is_array) {
+              std::string word = "uint(" + idx_val_expr + ")";
+              uint64_t count = static_cast<uint64_t>(info.array_size);
+              if (info.is_part) {
+                word = "(uint(" + idx_val_expr + ") / " +
+                       std::to_string(info.element_width) + "u)";
+                count *= static_cast<uint64_t>(info.element_width);
+              }
               std::string base = "(gid * " + std::to_string(info.array_size) +
-                                 "u) + uint(" + idx_val_expr + ")";
-              std::string guard =
-                  "(" + idx_xz_expr + " == 0u && " + idx_val_expr + " < " +
-                  std::to_string(info.array_size) + "u)";
+                                 "u) + " + word;
+              std::string guard = "(" + idx_xz_expr + " == 0u && ulong(" +
+                                  idx_val_expr + ") < " +
+                                  std::to_string(count) + "ul)";
               if (use_nb && sched_nba_bitmap_arrays.count(info.lhs) > 0u) {
-                const std::string __i = "uint(" + idx_val_expr + ")";
+                const std::string __i = word;
                 target_val = nba_touch4_expr(info.lhs, __i, false);
                 target_xz = nba_touch4_expr(info.lhs, __i, true);
               } else if (use_nb) {
@@ -23128,6 +23219,28 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               } else {
                 target_val = val_name(info.lhs) + "[" + base + "]";
                 target_xz = xz_name(info.lhs) + "[" + base + "]";
+              }
+              if (info.is_part) {
+                Lvalue4 lhs;
+                lhs.ok = true;
+                lhs.val = target_val;
+                lhs.xz = target_xz;
+                lhs.width = info.width;
+                lhs.base_width = info.element_width;
+                lhs.is_range = true;
+                lhs.is_indexed_range = true;
+                lhs.range_index_val =
+                    "(uint(" + idx_val_expr + ") % " +
+                    std::to_string(info.element_width) + "u)";
+                lhs.guard = guard;
+                FsExpr rhs;
+                rhs.val = val_expr;
+                rhs.xz = xz_expr;
+                rhs.width = info.width;
+                emit_range_select4(lhs, rhs, target_val, target_xz, indent + 2);
+                out << pad2 << "  break;\n";
+                out << pad2 << "}\n";
+                continue;
               }
               out << pad2 << "  if " << guard << " {\n";
               out << pad2 << "    " << target_val << " = "
@@ -25455,6 +25568,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                   << fork_it->second << "u);\n";
               out << pad << "  if (sched_state[__gpga_didx] != GPGA_SCHED_PROC_DONE) {\n";
               out << pad << "    sched_state[__gpga_didx] = GPGA_SCHED_PROC_DONE;\n";
+              out << pad << "    sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
               out << pad << "    uint parent = sched_parent[__gpga_didx];\n";
               out << pad << "    if (parent != GPGA_SCHED_NO_PARENT) {\n";
               out << pad << "      uint pidx = gpga_sched_index(gid, parent);\n";
@@ -25474,15 +25588,23 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               return;
             }
             auto it = global_block_targets.find(stmt.disable_target);
-            if (it == global_block_targets.end()) {
+            std::pair<std::string, std::string> end_of_block = {
+                "@end_pid:" + stmt.disable_target + "@",
+                "@end_pc::" + stmt.disable_target + "@"};
+            if (it != global_block_targets.end()) {
+              end_of_block = {std::to_string(it->second.first),
+                              std::to_string(it->second.second)};
+            }
+            if (it == global_block_targets.end() &&
+                !all_block_labels.count(stmt.disable_target)) {
               out << pad << "sched_error[gid] = 1u;\n";
               out << pad << "sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
               return;
             }
             out << pad << "{\n";
             out << pad << "  uint __gpga_didx = gpga_sched_index(gid, "
-                << it->second.first << "u);\n";
-            out << pad << "  sched_pc[__gpga_didx] = " << it->second.second
+                << end_of_block.first << "u);\n";
+            out << pad << "  sched_pc[__gpga_didx] = " << end_of_block.second
                 << "u;\n";
             out << pad << "  sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
             out << pad << "  sched_state[__gpga_didx] = GPGA_SCHED_PROC_READY;\n";
@@ -25761,9 +25883,6 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             bool first = true;
             std::unordered_set<std::string> case_blocked;
             for (const auto& item : stmt.case_items) {
-              if (StatementListIsEmpty(item.body)) {
-                continue;
-              }
               std::string cond;
               for (const auto& label : item.labels) {
                 int label_width = ExprWidth(*label, module);
@@ -26355,6 +26474,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             }
         }
           for (const auto& entry : block_end_pc) {
+            block_ends.emplace(entry.first,
+                               std::make_pair(static_cast<int>(proc.pid), entry.second));
             if (global_block_targets.count(entry.first) == 0u) {
               global_block_targets[entry.first] =
                   std::make_pair(proc.pid, entry.second);
@@ -27128,9 +27249,23 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                   }
                 }
                 if (disable_pid < 0) {
+                  auto known = fork_label_targets.find(stmt.disable_target);
+                  if (known != fork_label_targets.end()) {
+                    disable_pid = known->second;
+                  }
+                }
+                if (disable_pid < 0) {
                   auto global_it =
                       global_block_targets.find(stmt.disable_target);
-                  if (global_it == global_block_targets.end()) {
+                  std::pair<std::string, std::string> end_of_block = {
+                      "@end_pid:" + stmt.disable_target + "@",
+                      "@end_pc::" + stmt.disable_target + "@"};
+                  if (global_it != global_block_targets.end()) {
+                    end_of_block = {std::to_string(global_it->second.first),
+                                    std::to_string(global_it->second.second)};
+                  }
+                  if (global_it == global_block_targets.end() &&
+                      !all_block_labels.count(stmt.disable_target)) {
                     out << "                  sched_error[gid] = 1u;\n";
                     out << "                  sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
                     out << "                  break;\n";
@@ -27139,9 +27274,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                   }
                   out << "                  {\n";
                   out << "                    uint __gpga_didx = gpga_sched_index(gid, "
-                      << global_it->second.first << "u);\n";
+                      << end_of_block.first << "u);\n";
                   out << "                    sched_pc[__gpga_didx] = "
-                      << global_it->second.second << "u;\n";
+                      << end_of_block.second << "u;\n";
                   out << "                    sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
                   out << "                    sched_state[__gpga_didx] = GPGA_SCHED_PROC_READY;\n";
                   out << "                  }\n";
@@ -27156,6 +27291,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                     << disable_pid << "u);\n";
                 out << "                    if (sched_state[__gpga_didx] != GPGA_SCHED_PROC_DONE) {\n";
                 out << "                      sched_state[__gpga_didx] = GPGA_SCHED_PROC_DONE;\n";
+                out << "                      sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
                 out << "                      uint parent = sched_parent[__gpga_didx];\n";
                 out << "                      if (parent != GPGA_SCHED_NO_PARENT) {\n";
                 out << "                        uint pidx = gpga_sched_index(gid, parent);\n";
@@ -28136,6 +28272,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               strobe_pid_value = pid_it->second;
             }
             std::string pid_expr = std::to_string(strobe_pid_value) + "u";
+            out << "      {\n";
             out << "      uint __gpga_strobe_count = sched_strobe_pending[(gid * "
                 << "GPGA_SCHED_STROBE_COUNT) + " << i << "u];\n";
             out << "      while (__gpga_strobe_count > 0u) {\n";
@@ -28145,6 +28282,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             out << "      }\n";
             out << "      sched_strobe_pending[(gid * GPGA_SCHED_STROBE_COUNT) + "
                 << i << "u] = 0u;\n";
+            out << "      }\n";
           }
         }
         if (!system_task_info.monitor_stmts.empty()) {
@@ -30199,11 +30337,12 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             out << "                        __gpga_lhs_cmp, __gpga_lhs_width, true);\n";
             out << "                    __gpga_rhs_cmp = gpga_sched_vm_wide_extend(\n";
             out << "                        __gpga_rhs_cmp, __gpga_rhs_width, true);\n";
-            out << "                  }\n";
+            out << "                  } else {\n";
             out << "                  __gpga_lhs_cmp = gpga_sched_vm_wide_mask_value(\n";
             out << "                      __gpga_lhs_cmp, __gpga_eval_width);\n";
             out << "                  __gpga_rhs_cmp = gpga_sched_vm_wide_mask_value(\n";
             out << "                      __gpga_rhs_cmp, __gpga_eval_width);\n";
+            out << "                  }\n";
             out << "                  bool __gpga_true = false;\n";
             out << "                  if (__gpga_signed) {\n";
             out << "                    if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_LT) {\n";
@@ -34915,7 +35054,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         }
       }
     }
-    return out_buf.str();
+    return finished_text();
   }
 
   std::unordered_set<std::string> sequential_regs;
@@ -36055,7 +36194,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
     std::string lhs = ExtendExpr(case_value, case_width, target);
     std::string rhs = EmitExpr(label, module, locals, regs);
     std::string rhs_ext = ExtendExpr(rhs, label_width, target);
-    return "(" + lhs + " == " + rhs_ext + ")";
+    return SameValue(lhs, rhs_ext, target);
   };
   emit_comb_stmt = [&](const Statement& stmt, int indent) {
     std::string pad(indent, ' ');
@@ -36639,7 +36778,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       std::string lhs = ExtendExpr(case_value, case_width, target);
       std::string rhs = EmitExpr(label, module, init_locals, init_regs);
       std::string rhs_ext = ExtendExpr(rhs, label_width, target);
-      return "(" + lhs + " == " + rhs_ext + ")";
+      return SameValue(lhs, rhs_ext, target);
     };
     emit_init_stmt = [&](const Statement& stmt, int indent) {
       std::string pad(indent, ' ');
@@ -36973,7 +37112,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       std::string lhs = ExtendExpr(case_value, case_width, target);
       std::string rhs = EmitExpr(label, module, tick_locals, tick_regs);
       std::string rhs_ext = ExtendExpr(rhs, label_width, target);
-      return "(" + lhs + " == " + rhs_ext + ")";
+      return SameValue(lhs, rhs_ext, target);
     };
     emit_stmt = [&](const Statement& stmt, int indent,
                     const std::unordered_map<std::string, std::string>& nb_map) {
@@ -37651,6 +37790,30 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         }
       };
 
+      std::unordered_set<std::string> all_block_labels;
+      for_each_proc_stmt([&](const Statement& stmt) {
+        std::function<void(const Statement&)> look = [&](const Statement& each) {
+          if (!each.block_label.empty()) {
+            all_block_labels.insert(each.block_label);
+          }
+          for (const auto* body :
+               {&each.for_body, &each.while_body, &each.repeat_body,
+                &each.delay_body, &each.event_body, &each.wait_body,
+                &each.forever_body, &each.then_branch, &each.else_branch,
+                &each.block, &each.default_branch}) {
+            for (const auto& inner : *body) {
+              look(inner);
+            }
+          }
+          for (const auto& item : each.case_items) {
+            for (const auto& inner : item.body) {
+              look(inner);
+            }
+          }
+        };
+        look(stmt);
+      });
+
       std::unordered_set<std::string> force_targets;
       std::unordered_set<std::string> passign_targets;
       std::vector<const Statement*> force_stmts;
@@ -38111,6 +38274,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         int range_lsb = 0;
         int array_size = 0;
         int element_width = 0;
+        bool is_part = false;  ///< Some bits of an array element.
       };
 
       std::unordered_map<const Statement*, uint32_t> delay_assign_ids;
@@ -38145,7 +38309,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           info.is_array = is_array;
           info.element_width = element_width;
           info.array_size = array_size;
-          if (is_array) {
+          if (is_array && stmt.assign.lhs_part_width > 0) {
+            info.is_part = true;
+            info.width = stmt.assign.lhs_part_width;
+          } else if (is_array) {
             info.width = element_width;
           } else if (stmt.assign.lhs_index) {
             info.is_bit_select = true;
@@ -40427,15 +40594,30 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           std::string target;
           if (info.is_array) {
             std::string idx = "uint(" + idx_val_expr + ")";
+            uint64_t count = static_cast<uint64_t>(info.array_size);
+            if (info.is_part) {
+              count *= static_cast<uint64_t>(info.element_width);
+            }
+            std::string guard =
+                "(ulong(" + idx + ") < " + std::to_string(count) + "ul)";
+            const std::string bit =
+                "(" + idx + " % " + std::to_string(info.element_width) + "u)";
+            if (info.is_part) {
+              idx = "(" + idx + " / " + std::to_string(info.element_width) +
+                    "u)";
+            }
             std::string base = "(gid * " + std::to_string(info.array_size) +
                                "u) + " + idx;
-            std::string guard =
-                "(" + idx + " < " + std::to_string(info.array_size) + "u)";
             target = NbaShadowElem2(info.lhs, idx, base, use_nb,
                                     &sched_nba_bitmap_arrays);
             out << pad2 << "  if " << guard << " {\n";
             out << pad2 << "    " << target << " = "
-                << MaskForWidthExpr(val_expr, info.width) << ";\n";
+                << (info.is_part
+                        ? EmitRangeSelectUpdate(
+                              target, bit, info.element_width, info.width,
+                              MaskForWidthExpr(val_expr, info.width))
+                        : MaskForWidthExpr(val_expr, info.width))
+                << ";\n";
             out << pad2 << "  }\n";
             out << pad2 << "  break;\n";
             out << pad2 << "}\n";
@@ -42688,6 +42870,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                 << fork_it->second << "u);\n";
             out << pad << "  if (sched_state[__gpga_didx] != GPGA_SCHED_PROC_DONE) {\n";
             out << pad << "    sched_state[__gpga_didx] = GPGA_SCHED_PROC_DONE;\n";
+            out << pad << "    sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
             out << pad << "    uint parent = sched_parent[__gpga_didx];\n";
             out << pad << "    if (parent != GPGA_SCHED_NO_PARENT) {\n";
             out << pad << "      uint pidx = gpga_sched_index(gid, parent);\n";
@@ -42707,15 +42890,23 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             return;
           }
           auto it = global_block_targets.find(stmt.disable_target);
-          if (it == global_block_targets.end()) {
+          std::pair<std::string, std::string> end_of_block = {
+              "@end_pid:" + stmt.disable_target + "@",
+              "@end_pc::" + stmt.disable_target + "@"};
+          if (it != global_block_targets.end()) {
+            end_of_block = {std::to_string(it->second.first),
+                            std::to_string(it->second.second)};
+          }
+          if (it == global_block_targets.end() &&
+              !all_block_labels.count(stmt.disable_target)) {
             out << pad << "sched_error[gid] = 1u;\n";
             out << pad << "sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
             return;
           }
           out << pad << "{\n";
           out << pad << "  uint __gpga_didx = gpga_sched_index(gid, "
-              << it->second.first << "u);\n";
-          out << pad << "  sched_pc[__gpga_didx] = " << it->second.second
+              << end_of_block.first << "u);\n";
+          out << pad << "  sched_pc[__gpga_didx] = " << end_of_block.second
               << "u;\n";
           out << pad << "  sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
           out << pad << "  sched_state[__gpga_didx] = GPGA_SCHED_PROC_READY;\n";
@@ -42918,9 +43109,6 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           case_value = maybe_hoist_case_value(case_value, case_width, indent);
           bool first = true;
           for (const auto& item : stmt.case_items) {
-            if (StatementListIsEmpty(item.body)) {
-              continue;
-            }
             std::string cond;
             for (const auto& label : item.labels) {
               int label_width = ExprWidth(*label, module);
@@ -42929,7 +43117,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               std::string rhs = EmitExpr(*label, module, locals_override,
                                          sched_regs);
               std::string rhs_ext = ExtendExpr(rhs, label_width, target);
-              std::string piece = "(" + lhs + " == " + rhs_ext + ")";
+              std::string piece = SameValue(lhs, rhs_ext, target);
               if (!cond.empty()) {
                 cond += " || ";
               }
@@ -43422,6 +43610,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           }
         }
         for (const auto& entry : block_end_pc) {
+          block_ends.emplace(entry.first,
+                             std::make_pair(static_cast<int>(proc.pid), entry.second));
           if (global_block_targets.count(entry.first) == 0u) {
             global_block_targets[entry.first] =
                 std::make_pair(proc.pid, entry.second);
@@ -43478,9 +43668,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             next_pc = next_override_it->second;
           }
           out << "                case " << pc << ": {\n";
-            if (const size_t records = CountServiceCalls(stmt)) {
-              emit_service_room(records);
-            }
+          if (const size_t records = CountServiceCalls(stmt)) {
+            emit_service_room(records);
+          }
           if (splitter.IsJump(stmt) || splitter.IsExit(stmt)) {
             const int goto_pc =
                 splitter.IsJump(stmt) ? splitter.Target(stmt) : next_pc;
@@ -44149,9 +44339,23 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                 }
               }
               if (disable_pid < 0) {
+                auto known = fork_label_targets.find(stmt.disable_target);
+                if (known != fork_label_targets.end()) {
+                  disable_pid = known->second;
+                }
+              }
+              if (disable_pid < 0) {
                 auto global_it =
                     global_block_targets.find(stmt.disable_target);
-                if (global_it == global_block_targets.end()) {
+                std::pair<std::string, std::string> end_of_block = {
+                    "@end_pid:" + stmt.disable_target + "@",
+                    "@end_pc::" + stmt.disable_target + "@"};
+                if (global_it != global_block_targets.end()) {
+                  end_of_block = {std::to_string(global_it->second.first),
+                                  std::to_string(global_it->second.second)};
+                }
+                if (global_it == global_block_targets.end() &&
+                    !all_block_labels.count(stmt.disable_target)) {
                   out << "                  sched_error[gid] = 1u;\n";
                   out << "                  sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
                   out << "                  break;\n";
@@ -44160,9 +44364,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                 }
                 out << "                  {\n";
                 out << "                    uint __gpga_didx = gpga_sched_index(gid, "
-                    << global_it->second.first << "u);\n";
+                    << end_of_block.first << "u);\n";
                 out << "                    sched_pc[__gpga_didx] = "
-                    << global_it->second.second << "u;\n";
+                    << end_of_block.second << "u;\n";
                 out << "                    sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
                 out << "                    sched_state[__gpga_didx] = GPGA_SCHED_PROC_READY;\n";
                 out << "                  }\n";
@@ -44177,6 +44381,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                   << disable_pid << "u);\n";
               out << "                    if (sched_state[__gpga_didx] != GPGA_SCHED_PROC_DONE) {\n";
               out << "                      sched_state[__gpga_didx] = GPGA_SCHED_PROC_DONE;\n";
+              out << "                      sched_wait_kind[__gpga_didx] = GPGA_SCHED_WAIT_NONE;\n";
               out << "                      uint parent = sched_parent[__gpga_didx];\n";
               out << "                      if (parent != GPGA_SCHED_NO_PARENT) {\n";
               out << "                        uint pidx = gpga_sched_index(gid, parent);\n";
@@ -45072,7 +45277,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             strobe_pid_value = pid_it->second;
           }
           std::string pid_expr = std::to_string(strobe_pid_value) + "u";
-          out << "      uint __gpga_strobe_count = sched_strobe_pending[(gid * "
+          out << "      {\n";
+            out << "      uint __gpga_strobe_count = sched_strobe_pending[(gid * "
               << "GPGA_SCHED_STROBE_COUNT) + " << i << "u];\n";
           out << "      while (__gpga_strobe_count > 0u) {\n";
           emit_service_record_with_pid("GPGA_SERVICE_KIND_STROBE", pid_expr,
@@ -45081,6 +45287,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           out << "      }\n";
           out << "      sched_strobe_pending[(gid * GPGA_SCHED_STROBE_COUNT) + "
               << i << "u] = 0u;\n";
+            out << "      }\n";
         }
         }
       if (!system_task_info.monitor_stmts.empty()) {
@@ -45853,8 +46060,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "            uint __gpga_width = sched_vm_expr[__gpga_ip++];\n";
       out << "            const GpgaSchedVmSignalEntry __gpga_sig =\n";
       out << "                sched_vm_signal_entry[__gpga_arg];\n";
-      out << "            if ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u ||\n";
-      out << "                __gpga_sig.array_size <= 1u) {\n";
+      out << "            if (__gpga_sig.array_size <= 1u) {\n";
       out << "              __gpga_expr_ok = false;\n";
       out << "              break;\n";
       out << "            }\n";
@@ -45886,16 +46092,16 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "                    gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
         out << "                __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
         out << "                __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
-        out << "                __gpga_is_real[__gpga_sp - 1u] = false;\n";
+        out << "                __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
         out << "                break;\n";
         out << "              }\n";
       }
       out << "              __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
       out << "              __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
-      out << "              __gpga_is_real[__gpga_sp - 1u] = false;\n";
+      out << "              __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
       out << "              break;\n";
       out << "            }\n";
-      out << "            __gpga_is_real[__gpga_sp - 1u] = false;\n";
+      out << "            __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
       if (vm_expr_wide_bits > 64u) {
         out << "            if (__gpga_width > 64u) {\n";
         out << "              uint __gpga_words = (__gpga_width + 63u) >> 6u;\n";
@@ -46633,11 +46839,12 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "                      __gpga_lhs_cmp, __gpga_lhs_width, true);\n";
         out << "                  __gpga_rhs_cmp = gpga_sched_vm_wide_extend(\n";
         out << "                      __gpga_rhs_cmp, __gpga_rhs_width, true);\n";
-        out << "                }\n";
+        out << "                } else {\n";
         out << "                __gpga_lhs_cmp = gpga_sched_vm_wide_mask_value(\n";
         out << "                    __gpga_lhs_cmp, __gpga_eval_width);\n";
         out << "                __gpga_rhs_cmp = gpga_sched_vm_wide_mask_value(\n";
         out << "                    __gpga_rhs_cmp, __gpga_eval_width);\n";
+        out << "                }\n";
         out << "                bool __gpga_true = false;\n";
         out << "                if (__gpga_signed) {\n";
         out << "                  if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_LT) {\n";
@@ -46988,33 +47195,139 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "            __gpga_sp -= 1u;\n";
       out << "            break;\n";
       out << "          }\n";
-      out << "          case GPGA_SCHED_VM_EXPR_OP_TERNARY: {\n";
-      out << "            if (__gpga_sp < 3u) {\n";
-      out << "              __gpga_expr_ok = false;\n";
-      out << "              break;\n";
-      out << "            }\n";
-      out << "            uint __gpga_width = sched_vm_expr[__gpga_ip++];\n";
-      out << "            ulong __gpga_else = __gpga_vals[__gpga_sp - 1u];\n";
-      out << "            ulong __gpga_then = __gpga_vals[__gpga_sp - 2u];\n";
-      out << "            ulong __gpga_cond = __gpga_vals[__gpga_sp - 3u];\n";
-      out << "            uint __gpga_cond_width = __gpga_widths[__gpga_sp - 3u];\n";
+      out << "      case GPGA_SCHED_VM_EXPR_OP_TERNARY: {\n";
+      out << "        if (__gpga_sp < 3u) {\n";
+      out << "          __gpga_expr_ok = false;\n";
+      out << "          break;\n";
+      out << "        }\n";
+      out << "        uint __gpga_width = sched_vm_expr[__gpga_ip++];\n";
+      out << "        ulong __gpga_else_val = __gpga_vals[__gpga_sp - 1u];\n";
+      out << "        ulong __gpga_then_val = __gpga_vals[__gpga_sp - 2u];\n";
+      out << "        ulong __gpga_cond_val = __gpga_vals[__gpga_sp - 3u];\n";
+      out << "        uint __gpga_else_width = __gpga_widths[__gpga_sp - 1u];\n";
+      out << "        uint __gpga_then_width = __gpga_widths[__gpga_sp - 2u];\n";
+      out << "        uint __gpga_cond_width = __gpga_widths[__gpga_sp - 3u];\n";
+      out << "        bool __gpga_else_real = __gpga_is_real[__gpga_sp - 1u];\n";
+      out << "        bool __gpga_then_real = __gpga_is_real[__gpga_sp - 2u];\n";
+      out << "        bool __gpga_cond_real = __gpga_is_real[__gpga_sp - 3u];\n";
+      out << "        bool __gpga_cond_true = false;\n";
+      out << "        if (__gpga_cond_real) {\n";
+      out << "          __gpga_cond_true = !gpga_double_is_zero(__gpga_cond_val);\n";
+      out << "        } else {\n";
+      if (vm_expr_wide_bits > 64u) {
+        out << "          if (__gpga_cond_width > 64u) {\n";
+        out << "            GpgaWide" << vm_expr_wide_bits
+            << " __gpga_cond_wide = __gpga_wide_vals[__gpga_sp - 3u];\n";
+        out << "            __gpga_cond_wide = gpga_sched_vm_wide_mask_value(\n";
+        out << "                __gpga_cond_wide, __gpga_cond_width);\n";
+        out << "            __gpga_cond_true = gpga_sched_vm_wide_any_masked(\n";
+        out << "                __gpga_cond_wide, __gpga_cond_width);\n";
+        out << "          } else {\n";
+      } else {
+        out << "          if (__gpga_cond_width > 64u) {\n";
+        out << "            __gpga_expr_ok = false;\n";
+        out << "            break;\n";
+        out << "          }\n";
+      }
       out << "            ulong __gpga_cond_mask = (__gpga_cond_width >= 64u)\n";
       out << "                ? ~0ul\n";
       out << "                : ((__gpga_cond_width == 0u)\n";
       out << "                       ? 0ul\n";
       out << "                       : ((1ul << __gpga_cond_width) - 1ul));\n";
-      out << "            bool __gpga_true = ((__gpga_cond & __gpga_cond_mask) != 0ul);\n";
-      out << "            ulong __gpga_val = __gpga_true ? __gpga_then : __gpga_else;\n";
-      out << "            ulong __gpga_out_mask = (__gpga_width >= 64u)\n";
-      out << "                ? ~0ul\n";
-      out << "                : ((__gpga_width == 0u)\n";
-      out << "                       ? 0ul\n";
-      out << "                       : ((1ul << __gpga_width) - 1ul));\n";
-      out << "            __gpga_vals[__gpga_sp - 3u] = __gpga_val & __gpga_out_mask;\n";
-      out << "            __gpga_widths[__gpga_sp - 3u] = __gpga_width;\n";
-      out << "            __gpga_sp -= 2u;\n";
-      out << "            break;\n";
+      out << "            __gpga_cond_true =\n";
+      out << "                ((__gpga_cond_val & __gpga_cond_mask) != 0ul);\n";
+      if (vm_expr_wide_bits > 64u) {
+        out << "          }\n";
+      }
+      out << "        }\n";
+      out << "        bool __gpga_out_real = __gpga_then_real || __gpga_else_real;\n";
+      out << "        if (__gpga_out_real) {\n";
+      out << "          bool __gpga_take_then = __gpga_cond_true;\n";
+      out << "          bool __gpga_src_real = __gpga_take_then ? __gpga_then_real\n";
+      out << "                                                   : __gpga_else_real;\n";
+      out << "          ulong __gpga_src_val = __gpga_take_then ? __gpga_then_val\n";
+      out << "                                                   : __gpga_else_val;\n";
+      out << "          uint __gpga_src_width = __gpga_take_then\n";
+      out << "              ? __gpga_then_width\n";
+      out << "              : __gpga_else_width;\n";
+      out << "          if (__gpga_src_real) {\n";
+      out << "            __gpga_vals[__gpga_sp - 3u] = __gpga_src_val;\n";
+      out << "          } else {\n";
+      if (vm_expr_wide_bits > 64u) {
+        out << "            if (__gpga_src_width > 64u) {\n";
+        out << "              GpgaWide" << vm_expr_wide_bits
+            << " __gpga_src_wide = __gpga_take_then\n";
+        out << "                  ? __gpga_wide_vals[__gpga_sp - 2u]\n";
+        out << "                  : __gpga_wide_vals[__gpga_sp - 1u];\n";
+        out << "              __gpga_src_wide = gpga_sched_vm_wide_mask_value(\n";
+        out << "                  __gpga_src_wide, __gpga_src_width);\n";
+        out << "              ulong __gpga_src_u64 = gpga_wide_to_u64_" << vm_expr_wide_bits
+            << "(__gpga_src_wide);\n";
+        out << "              __gpga_vals[__gpga_sp - 3u] = gpga_double_from_u64(__gpga_src_u64);\n";
+        out << "            } else {\n";
+      }
+      out << "              ulong __gpga_src_mask = (__gpga_src_width >= 64u)\n";
+      out << "                  ? ~0ul\n";
+      out << "                  : ((__gpga_src_width == 0u)\n";
+      out << "                         ? 0ul\n";
+      out << "                         : ((1ul << __gpga_src_width) - 1ul));\n";
+      out << "              ulong __gpga_src_val_masked = __gpga_src_val & __gpga_src_mask;\n";
+      out << "              __gpga_vals[__gpga_sp - 3u] = gpga_double_from_u64(__gpga_src_val_masked);\n";
+      if (vm_expr_wide_bits > 64u) {
+        out << "            }\n";
+      } else {
+        out << "            if (__gpga_src_width > 64u) {\n";
+        out << "              __gpga_expr_ok = false;\n";
+        out << "              break;\n";
+        out << "            }\n";
+      }
       out << "          }\n";
+      out << "          __gpga_widths[__gpga_sp - 3u] = __gpga_width;\n";
+      out << "          __gpga_is_real[__gpga_sp - 3u] = true;\n";
+      out << "          __gpga_sp -= 2u;\n";
+      out << "          break;\n";
+      out << "        }\n";
+      if (vm_expr_wide_bits > 64u) {
+        out << "        if (__gpga_width > 64u) {\n";
+        out << "          GpgaWide" << vm_expr_wide_bits
+            << " __gpga_then_wide = (__gpga_then_width > 64u)\n";
+        out << "              ? __gpga_wide_vals[__gpga_sp - 2u]\n";
+        out << "              : gpga_wide_from_u64_" << vm_expr_wide_bits
+            << "(__gpga_then_val);\n";
+        out << "          GpgaWide" << vm_expr_wide_bits
+            << " __gpga_else_wide = (__gpga_else_width > 64u)\n";
+        out << "              ? __gpga_wide_vals[__gpga_sp - 1u]\n";
+        out << "              : gpga_wide_from_u64_" << vm_expr_wide_bits
+            << "(__gpga_else_val);\n";
+        out << "          GpgaWide" << vm_expr_wide_bits
+            << " __gpga_out_val = __gpga_cond_true ? __gpga_then_wide : __gpga_else_wide;\n";
+        out << "          __gpga_out_val = gpga_sched_vm_wide_mask_value(\n";
+        out << "              __gpga_out_val, __gpga_width);\n";
+        out << "          __gpga_wide_vals[__gpga_sp - 3u] = __gpga_out_val;\n";
+        out << "          __gpga_vals[__gpga_sp - 3u] = __gpga_out_val.w[0];\n";
+        out << "          __gpga_widths[__gpga_sp - 3u] = __gpga_width;\n";
+        out << "          __gpga_is_real[__gpga_sp - 3u] = false;\n";
+        out << "          __gpga_sp -= 2u;\n";
+        out << "          break;\n";
+        out << "        }\n";
+      } else {
+        out << "        if (__gpga_width > 64u) {\n";
+        out << "          __gpga_expr_ok = false;\n";
+        out << "          break;\n";
+        out << "        }\n";
+      }
+      out << "        ulong __gpga_val = __gpga_cond_true ? __gpga_then_val : __gpga_else_val;\n";
+      out << "        ulong __gpga_out_mask = (__gpga_width >= 64u)\n";
+      out << "            ? ~0ul\n";
+      out << "            : ((__gpga_width == 0u)\n";
+      out << "                   ? 0ul\n";
+      out << "                   : ((1ul << __gpga_width) - 1ul));\n";
+      out << "        __gpga_vals[__gpga_sp - 3u] = __gpga_val & __gpga_out_mask;\n";
+      out << "        __gpga_widths[__gpga_sp - 3u] = __gpga_width;\n";
+      out << "        __gpga_is_real[__gpga_sp - 3u] = false;\n";
+      out << "        __gpga_sp -= 2u;\n";
+      out << "        break;\n";
+      out << "      }\n";
       out << "          default: {\n";
       out << "            __gpga_expr_ok = false;\n";
       out << "            break;\n";
@@ -47252,8 +47565,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "        uint __gpga_width = sched_vm_expr[__gpga_ip++];\n";
       out << "        const GpgaSchedVmSignalEntry __gpga_sig =\n";
       out << "            sched_vm_signal_entry[__gpga_arg];\n";
-      out << "        if ((__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u ||\n";
-      out << "            __gpga_sig.array_size <= 1u) {\n";
+      out << "        if (__gpga_sig.array_size <= 1u) {\n";
       out << "          __gpga_expr_ok = false;\n";
       out << "          break;\n";
       out << "        }\n";
@@ -47285,16 +47597,16 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "                gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
         out << "            __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
         out << "            __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
-        out << "            __gpga_is_real[__gpga_sp - 1u] = false;\n";
+        out << "            __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
         out << "            break;\n";
         out << "          }\n";
       }
       out << "          __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
       out << "          __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
-      out << "          __gpga_is_real[__gpga_sp - 1u] = false;\n";
+      out << "          __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
       out << "          break;\n";
       out << "        }\n";
-      out << "        __gpga_is_real[__gpga_sp - 1u] = false;\n";
+      out << "        __gpga_is_real[__gpga_sp - 1u] = (__gpga_sig.flags & GPGA_SCHED_VM_SIGNAL_FLAG_REAL) != 0u;\n";
       if (vm_expr_wide_bits > 64u) {
         out << "        if (__gpga_width > 64u) {\n";
         out << "          uint __gpga_words = (__gpga_width + 63u) >> 6u;\n";
@@ -47996,11 +48308,12 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "                  __gpga_lhs_cmp, __gpga_lhs_width, true);\n";
         out << "              __gpga_rhs_cmp = gpga_sched_vm_wide_extend(\n";
         out << "                  __gpga_rhs_cmp, __gpga_rhs_width, true);\n";
-        out << "            }\n";
+        out << "            } else {\n";
         out << "            __gpga_lhs_cmp = gpga_sched_vm_wide_mask_value(\n";
         out << "                __gpga_lhs_cmp, __gpga_eval_width);\n";
         out << "            __gpga_rhs_cmp = gpga_sched_vm_wide_mask_value(\n";
         out << "                __gpga_rhs_cmp, __gpga_eval_width);\n";
+        out << "            }\n";
         out << "            bool __gpga_true = false;\n";
         out << "            if (__gpga_signed) {\n";
         out << "              if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_LT) {\n";
@@ -51279,7 +51592,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
     }
     }
   }
-  return out_buf.str();
+  return finished_text();
 }
 
 }  // namespace

@@ -6,6 +6,8 @@
 
 namespace gpga {
 
+bool g_expressions_are_sized = false;
+
 namespace {
 
 uint64_t MaskForWidth(int width) {
@@ -286,7 +288,8 @@ bool EvalConstExpr4State(const Expr& expr,
       }
       int width = ValueWidth(value);
       bool signed_operand = expr.operand ? ExprIsSigned(*expr.operand) : false;
-      if (expr.unary_op == '+' || expr.unary_op == '-') {
+      if (!g_expressions_are_sized &&
+          (expr.unary_op == '+' || expr.unary_op == '-')) {
         width = std::max(width, 32);
       }
       if (expr.unary_op == 'K') {
@@ -470,7 +473,9 @@ bool EvalConstExpr4State(const Expr& expr,
           width = clamp_width(std::max(lhs_width, rhs_width));
           break;
         case '*':
-          width = clamp_width(lhs_width + rhs_width);
+          width = clamp_width(g_expressions_are_sized
+                                  ? std::max(lhs_width, rhs_width)
+                                  : lhs_width + rhs_width);
           break;
         case 'p':
           width = clamp_width(lhs_width);
@@ -1168,6 +1173,19 @@ bool EvalConstExpr(const Expr& expr,
     }
   }
   return true;
+}
+
+bool IsSignedElement(const Expr& expr, const Module& module) {
+  if (expr.kind != ExprKind::kIndex || !expr.base ||
+      expr.base->kind != ExprKind::kIdentifier) {
+    return false;
+  }
+  for (const auto& net : module.nets) {
+    if (net.name == expr.base->ident) {
+      return net.is_signed && net.array_size > 0;
+    }
+  }
+  return false;
 }
 
 }  // namespace gpga

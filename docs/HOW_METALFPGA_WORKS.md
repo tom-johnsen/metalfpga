@@ -178,6 +178,33 @@ if (sdf_file) {
 }
 ```
 
+### Phase 4b: Parameters and Lowering
+
+`SpecializeModules()` (elaboration.cc) gives every instance with parameters of its
+own a module of its own: the parser keeps its state at the start of each module
+(`Module::parse_again`), and the source is parsed again with those values. What a
+parameter decides while parsing (generate blocks, widths, ranges, the parts of
+`{c, s} = a + b`) is then right for that instance. Equal parameters share a module.
+
+`LowerProgram()` (lowering.cc) rewrites the modules into simpler Verilog:
+
+| Class | What it takes away |
+| --- | --- |
+| `Ranges` | every range but `[n:0]`, in vectors, arrays, ports and selects |
+| `SpellOutEvents` | `@*` inside a process: the signals by name |
+| `Leaves`, `Aborts` | `disable`: a bit that says "this block is over"; what is left ends blocks of other processes and every branch of a fork inside of them |
+| `Follows` | `assign` and `force` in processes: another process repeats them when their source changes |
+| `Calls` | tasks (they become part of the caller, hierarchical ones too), functions that have to run, recursion (a machine with a stack), loops nobody can count, `$swrite`, `$random` with its seed, file functions inside expressions |
+
+Names that begin with `__gpga_held` are variables of this kind; no process waits
+for them.
+
+What it cannot do is kept in `Module::faults` and told only when the module is used.
+
+A signal whose name the generator uses itself (`params`, `idx`), or that ends in
+`_next`, `_val` or `_xz`, has another name in the Metal text (`utils/msl_naming.hh`).
+The list comes from the generator's source: `scripts/update_msl_words.py`.
+
 ### Phase 5: Elaboration (lines 6824-6914)
 
 **Top Module Selection**:
@@ -617,6 +644,16 @@ ElaboratedDesign Elaborate(
   return result;
 }
 ```
+
+When all is flat, a row of passes prepares it for the generators, in this order:
+wire arrays become single wires (`SplitWireArrays`), switches and transistors
+become drivers on every net they reach (`JoinSwitchedNets`), forced wires get a
+selector (`ForceWires`), drivers that overlap are widened, path delays and gate
+delays become processes (`PathDelays`, `DelayLowering`), indexes outside of
+arrays and vectors are cut (`OutOfRange`, `PartsOverTheEdge`), bits nobody drives
+float, delayed writes to memories and wide registers go in pieces of 64 bits
+(`DelayedParts`), and `ContextSizer` gives every operator its width, sign and depth. After
+that nothing may change an expression without keeping its width.
 
 ### Key Operations
 

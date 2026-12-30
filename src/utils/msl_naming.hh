@@ -72,6 +72,21 @@ inline bool StartsWith(std::string_view value, std::string_view prefix) {
          value.compare(0, prefix.size(), prefix) == 0;
 }
 
+/// A word that the generator itself uses, or a name with an ending that it adds
+/// to others: "m_next" beside "m" would be there twice.
+inline bool IsGeneratorName(std::string_view name) {
+  static const std::unordered_set<std::string_view> kWords = {
+#include "utils/msl_words.inc"
+  };
+  auto ends_with = [&](std::string_view ending) {
+    return name.size() >= ending.size() &&
+           name.substr(name.size() - ending.size()) == ending;
+  };
+  return kWords.count(name) > 0 || StartsWith(name, "sched_") ||
+         StartsWith(name, "nb_") || StartsWith(name, "nbb_") ||
+         ends_with("_val") || ends_with("_xz") || ends_with("_next");
+}
+
 /**
  * @brief Mangle an identifier into an MSL-safe symbol.
  *
@@ -93,7 +108,8 @@ inline std::string MslMangleIdentifier(std::string_view name) {
     }
   }
   if (!needs_escape) {
-    if (IsMslReservedIdentifier(name) || StartsWith(name, "__gpga_") ||
+    if (IsMslReservedIdentifier(name) || IsGeneratorName(name) ||
+        StartsWith(name, "__gpga_") ||
         StartsWith(name, "gpga_")) {
       needs_escape = true;
     }

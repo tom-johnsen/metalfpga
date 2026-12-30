@@ -1,0 +1,23 @@
+module t_net_ya2;
+  localparam signed [31:0] S = -1;
+  localparam U = -1;
+  reg [35:0] r;
+  reg signed [7:0] k;
+  initial begin r = S;
+  $display("n %h", r);
+  r = 'd0 + S;
+  $display("n %h", r);
+  r = 'd0 + U;
+  $display("n %h", r);
+  r = 4'd1 + S;
+  $display("n %h", r);
+  k = -1;
+  r = 'd0 + k;
+  $display("n %h", r);
+  r = 'd1 * U;
+  $display("n %h", r);
+  if (U < 'd5) $display("n lt");
+  else $display("n ge");
+  r = (-1) + 0;
+  $display("n %h", r);
+  end endmodule
