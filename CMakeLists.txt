@@ -10,6 +10,7 @@ set(METALFPGA_SOURCES
   src/frontend/ast.cc
   src/frontend/verilog_parser.cc
   src/core/elaboration.cc
+  src/core/lowering.cc
   src/ir/ir.cc
   src/codegen/msl_codegen.cc
   src/codegen/host_codegen.mm
@@ -31,8 +32,30 @@ set(METALFPGA_MSL
   #src/msl/demo.metal
 )
 
+set(METALFPGA_EMBEDDED
+  include/gpga_4state.h
+  include/gpga_real.h
+  include/gpga_real_decl.h
+  include/gpga_real_test_ops.h
+  include/gpga_sched.h
+  include/gpga_wide.h
+  src/msl/gpga_real_lib.metal
+)
+list(TRANSFORM METALFPGA_EMBEDDED PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+list(JOIN METALFPGA_EMBEDDED "|" METALFPGA_EMBEDDED_LIST)
+set(METALFPGA_EMBEDDED_CC "${CMAKE_CURRENT_BINARY_DIR}/embedded_headers.cc")
+add_custom_command(
+  OUTPUT "${METALFPGA_EMBEDDED_CC}"
+  COMMAND ${CMAKE_COMMAND} "-DFILES=${METALFPGA_EMBEDDED_LIST}"
+          "-DOUT=${METALFPGA_EMBEDDED_CC}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedHeaders.cmake"
+  DEPENDS ${METALFPGA_EMBEDDED} cmake/EmbedHeaders.cmake
+  VERBATIM
+)
+
 add_library(metalfpga STATIC
   ${METALFPGA_SOURCES}
+  "${METALFPGA_EMBEDDED_CC}"
   ${METALFPGA_HEADERS}
   ${METALFPGA_MSL}
 )

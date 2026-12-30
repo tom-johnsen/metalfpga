@@ -181,8 +181,18 @@ std::vector<Token> Tokenize(const std::string& text) {
               value.push_back(esc);
               break;
           }
-          i += 2;
-          column += 2;
+          size_t used = 2;
+          if (esc >= '0' && esc <= '7') {  // one to three octal digits
+            int code = esc - '0';
+            while (used < 4u && i + used < text.size() &&
+                   text[i + used] >= '0' && text[i + used] <= '7') {
+              code = code * 8 + (text[i + used] - '0');
+              ++used;
+            }
+            value.back() = static_cast<char>(code);
+          }
+          i += used;
+          column += static_cast<int>(used);
           continue;
         }
         if (ch == '\n') {
@@ -1051,10 +1061,11 @@ class Parser {
          const ParseOptions& options,
          std::vector<DirectiveEvent> directives)
       : path_(std::move(path)),
-        tokens_(std::move(tokens)),
+        tokens_(std::make_shared<const std::vector<Token>>(std::move(tokens))),
         diagnostics_(diagnostics),
         options_(options),
-        directives_(std::move(directives)) {}
+        directives_(std::make_shared<const std::vector<DirectiveEvent>>(
+            std::move(directives))) {}
 
   bool ParseProgram(Program* out_program) {
     while (!IsAtEnd()) {
@@ -1088,6 +1099,7 @@ class Parser {
     std::string name;
     int width = 1;
     bool is_signed = false;
+    bool is_real = false;
     ChargeStrength charge = ChargeStrength::kNone;
     std::shared_ptr<Expr> msb_expr;
     std::shared_ptr<Expr> lsb_expr;
@@ -1102,6 +1114,7 @@ class Parser {
     bool lhs_is_range = false;
     std::unique_ptr<Expr> lhs_msb_expr;
     std::unique_ptr<Expr> lhs_lsb_expr;
+    std::vector<std::shared_ptr<Expr>> lhs_elements;
     std::unique_ptr<Expr> rhs;
     Strength strength0 = Strength::kStrong;
     Strength strength1 = Strength::kStrong;
@@ -1247,15 +1260,15 @@ class Parser {
     std::vector<UdpRow> rows;
   };
 
-  const Token& Peek() const { return tokens_[pos_]; }
+  const Token& Peek() const { return (*tokens_)[pos_]; }
   const Token& Peek(size_t lookahead) const {
     size_t index = pos_ + lookahead;
-    if (index >= tokens_.size()) {
-      return tokens_.back();
+    if (index >= tokens_->size()) {
+      return tokens_->back();
     }
-    return tokens_[index];
+    return (*tokens_)[index];
   }
-  const Token& Previous() const { return tokens_[pos_ - 1]; }
+  const Token& Previous() const { return (*tokens_)[pos_ - 1]; }
 
   bool IsAtEnd() const { return Peek().kind == TokenKind::kEnd; }
 
@@ -1317,6 +1330,90 @@ class Parser {
     return false;
   }
 
+  /// Tasks and named blocks have variables of their own. Each is a net of the
+  /// module under a name that nobody else has.
+  struct LocalScope {
+    std::string path;
+    std::unordered_map<std::string, std::string> names;
+  };
+
+  void EnterScope(const std::string& label) {
+    LocalScope scope;
+    scope.path = local_scopes_.empty() ? label
+                                       : local_scopes_.back().path + "." + label;
+    local_scopes_.push_back(std::move(scope));
+  }
+
+  void LeaveScope() { local_scopes_.pop_back(); }
+
+  bool NetExists(const std::string& name) const {
+    for (const auto& port : current_module_->ports) {
+      if (port.name == name) {
+        return true;
+      }
+    }
+    for (const auto& net : current_module_->nets) {
+      if (net.name == name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::string DeclareLocal(const std::string& name, int width, bool is_signed,
+                           const std::shared_ptr<Expr>& msb_expr,
+                           const std::shared_ptr<Expr>& lsb_expr,
+                           const std::vector<ArrayDim>& array_dims,
+                           bool is_real) {
+    if (local_scopes_.empty()) {
+      EnterScope("local");
+    }
+    LocalScope& scope = local_scopes_.back();
+    std::string unique;
+    auto known = scope.names.find(name);
+    if (known != scope.names.end()) {
+      unique = known->second;  // "input a; reg [7:0] a;"
+    } else {
+      unique = scope.path + "." + name;
+      for (size_t dot = 0; (dot = unique.find('.', dot)) != std::string::npos;) {
+        unique.replace(dot, 1, "__");
+      }
+      while (NetExists(unique)) {
+        unique += "_";
+      }
+      scope.names[name] = unique;
+      current_module_->local_paths.emplace(scope.path + "." + name, unique);
+      if (local_names_) {
+        local_names_->push_back(unique);
+      }
+    }
+    AddOrUpdateNet(current_module_, unique, NetType::kReg, width, is_signed,
+                   msb_expr, lsb_expr, array_dims, is_real);
+    if (generate_locals_) {
+      GeneratedNetDecl decl;
+      decl.type = NetType::kReg;
+      decl.name = unique;
+      decl.width = width;
+      decl.is_signed = is_signed;
+      decl.is_real = is_real;
+      decl.msb_expr = msb_expr;
+      decl.lsb_expr = lsb_expr;
+      decl.array_dims = array_dims;
+      generate_locals_->push_back(std::move(decl));
+    }
+    return unique;
+  }
+
+  std::string ResolveLocal(const std::string& name) const {
+    for (size_t i = local_scopes_.size(); i-- > 0;) {
+      auto it = local_scopes_[i].names.find(name);
+      if (it != local_scopes_[i].names.end()) {
+        return it->second;
+      }
+    }
+    return name;
+  }
+
   bool ConsumeHierIdentifier(std::string* out) {
     std::string name;
     if (!ConsumeIdentifier(&name)) {
@@ -1346,7 +1443,7 @@ class Parser {
       name += ".";
       name += part;
     }
-    *out = name;
+    *out = ResolveLocal(name);
     return true;
   }
 
@@ -1367,6 +1464,7 @@ class Parser {
   }
 
   bool ParseModule(Program* program) {
+    const auto start = std::make_shared<const Parser>(*this);
     std::string module_name;
     if (!ConsumeIdentifier(&module_name)) {
       ErrorHere("expected module name after 'module'");
@@ -1379,6 +1477,7 @@ class Parser {
     current_params_.clear();
     current_real_params_.clear();
     current_real_values_.clear();
+    current_texts_.clear();
     current_specparams_.clear();
     current_genvars_.Reset();
     gate_array_ranges_.clear();
@@ -1413,6 +1512,21 @@ class Parser {
         current_module_ = nullptr;
         if (!ApplyDefparams(&module)) {
           return false;
+        }
+        if (!module.parameters.empty()) {
+          module.parse_again =
+              [start](const std::unordered_map<std::string,
+                                               std::shared_ptr<Expr>>& values,
+                      Module* out) {
+                Parser again = *start;
+                again.overrides_ = &values;
+                Program parsed;
+                if (!again.ParseModule(&parsed)) {
+                  return false;
+                }
+                *out = std::move(parsed.modules.back());
+                return true;
+              };
         }
         program->modules.push_back(std::move(module));
         return true;
@@ -1621,6 +1735,13 @@ class Parser {
           assign.lhs_has_range = gate_assign.lhs_has_range;
           assign.lhs_msb = gate_assign.lhs_msb;
           assign.lhs_lsb = gate_assign.lhs_lsb;
+          if (gate_assign.lhs_msb_expr) {
+            assign.lhs_msb_expr = CloneExprSimple(*gate_assign.lhs_msb_expr);
+            assign.lhs_lsb_expr = CloneExprSimple(
+                gate_assign.lhs_is_range && gate_assign.lhs_lsb_expr
+                    ? *gate_assign.lhs_lsb_expr
+                    : *gate_assign.lhs_msb_expr);
+          }
           assign.rhs = std::move(gate_assign.rhs);
           assign.strength0 = gate_assign.strength0;
           assign.strength1 = gate_assign.strength1;
@@ -1667,6 +1788,7 @@ class Parser {
     current_params_.clear();
     current_real_params_.clear();
     current_real_values_.clear();
+    current_texts_.clear();
     current_specparams_.clear();
     current_genvars_.Reset();
     current_module_ = &module;
@@ -1971,7 +2093,7 @@ class Parser {
           return false;
         }
         pattern.value = value;
-        if (value == 'r' || value == 'f' || value == 'b' ||
+        if (value == 'r' || value == 'f' || value == '*' ||
             value == 'p' || value == 'n') {
           pattern.is_edge = true;
           pattern.edge_kind = value;
@@ -2196,224 +2318,196 @@ class Parser {
     return expr;
   }
 
-  std::unique_ptr<Expr> BuildUdpMatchExpr(const std::string& signal,
-                                          const UdpPattern& pattern,
-                                          const std::string& prev_signal) {
-    auto build_simple =
-        [&](const std::string& name, char value) -> std::unique_ptr<Expr> {
-      if (value == '?' || value == '-' || value == '*') {
+  /// True if the one-bit `signal` fits a symbol of a table; none: it always
+  /// does. Everything that is neither 0 nor 1 is x in a primitive.
+  std::unique_ptr<Expr> UdpFits(const std::string& signal, char symbol) {
+    auto is = [&](char bit) {
+      return MakeBinary('C', MakeIdentifierExpr(signal),
+                        MakeUdpLiteral(bit, 1));
+    };
+    switch (symbol) {
+      case '0':
+      case '1':
+        return is(symbol);
+      case 'b':
+        return options_.enable_4state ? MakeBinary('O', is('0'), is('1'))
+                                      : nullptr;
+      case 'x':
+      case 'z':
+        return options_.enable_4state
+                   ? MakeUnaryExpr('!', MakeBinary('O', is('0'), is('1')))
+                   : MakeNumberExpr(0u);
+      default:
         return nullptr;
-      }
-      auto lhs = MakeIdentifierExpr(name);
-      auto rhs = MakeUdpLiteral(value, 1);
-      return MakeBinary('C', std::move(lhs), std::move(rhs));
-    };
-    if (!pattern.is_edge) {
-      return build_simple(signal, pattern.value);
     }
-    auto combine_and = [&](std::unique_ptr<Expr> lhs,
-                           std::unique_ptr<Expr> rhs) -> std::unique_ptr<Expr> {
-      if (!lhs) {
-        return rhs;
-      }
-      if (!rhs) {
-        return lhs;
-      }
-      return MakeBinary('A', std::move(lhs), std::move(rhs));
-    };
-    auto combine_or = [&](std::unique_ptr<Expr> lhs,
-                          std::unique_ptr<Expr> rhs) -> std::unique_ptr<Expr> {
-      if (!lhs) {
-        return rhs;
-      }
-      if (!rhs) {
-        return lhs;
-      }
-      return MakeBinary('O', std::move(lhs), std::move(rhs));
-    };
-    auto build_edge_pair =
-        [&](char prev_val, char curr_val) -> std::unique_ptr<Expr> {
-      auto prev_cond = build_simple(prev_signal, prev_val);
-      auto curr_cond = build_simple(signal, curr_val);
-      return combine_and(std::move(prev_cond), std::move(curr_cond));
-    };
-    if (pattern.edge_kind != 0) {
-      std::unique_ptr<Expr> edge_expr;
-      auto add_edge = [&](char prev_val, char curr_val) {
-        edge_expr =
-            combine_or(std::move(edge_expr), build_edge_pair(prev_val, curr_val));
-      };
-      if (pattern.edge_kind == 'r') {
-        add_edge('0', '1');
-      } else if (pattern.edge_kind == 'f') {
-        add_edge('1', '0');
-      } else if (pattern.edge_kind == 'p') {
-        add_edge('0', '1');
-        add_edge('0', 'x');
-        add_edge('x', '1');
-        add_edge('0', 'z');
-        add_edge('z', '1');
-      } else if (pattern.edge_kind == 'n') {
-        add_edge('1', '0');
-        add_edge('1', 'x');
-        add_edge('x', '0');
-        add_edge('1', 'z');
-        add_edge('z', '0');
-      } else if (pattern.edge_kind == 'b') {
-        add_edge('0', '1');
-        add_edge('1', '0');
-        add_edge('0', 'x');
-        add_edge('x', '0');
-        add_edge('1', 'x');
-        add_edge('x', '1');
-        add_edge('0', 'z');
-        add_edge('z', '0');
-        add_edge('1', 'z');
-        add_edge('z', '1');
-      }
-      return edge_expr;
-    }
-    std::unique_ptr<Expr> prev_cond = build_simple(prev_signal, pattern.prev);
-    std::unique_ptr<Expr> curr_cond = build_simple(signal, pattern.curr);
-    return combine_and(std::move(prev_cond), std::move(curr_cond));
   }
 
+  std::unique_ptr<Expr> UdpBoth(std::unique_ptr<Expr> lhs,
+                                std::unique_ptr<Expr> rhs) {
+    if (!lhs || !rhs) {
+      return lhs ? std::move(lhs) : std::move(rhs);
+    }
+    return MakeBinary('A', std::move(lhs), std::move(rhs));
+  }
+
+  /// True if the change from `before` to `now` is the edge of a pattern.
+  std::unique_ptr<Expr> UdpEdge(const std::string& before,
+                                const std::string& now,
+                                const UdpPattern& pattern) {
+    std::vector<std::pair<char, char>> edges;
+    switch (pattern.edge_kind) {
+      case 'r':
+        edges = {{'0', '1'}};
+        break;
+      case 'f':
+        edges = {{'1', '0'}};
+        break;
+      case 'p':
+        edges = {{'0', '1'}, {'0', 'x'}, {'x', '1'}};
+        break;
+      case 'n':
+        edges = {{'1', '0'}, {'1', 'x'}, {'x', '0'}};
+        break;
+      case '*':
+        return nullptr;
+      default:
+        edges = {{pattern.prev, pattern.curr}};
+        break;
+    }
+    std::unique_ptr<Expr> any;
+    for (const auto& edge : edges) {
+      auto one = UdpBoth(UdpFits(before, edge.first), UdpFits(now, edge.second));
+      if (!one) {
+        return nullptr;
+      }
+      any = any ? MakeBinary('O', std::move(any), std::move(one))
+                : std::move(one);
+    }
+    return any;
+  }
+
+  static Statement UdpAssign(const std::string& name,
+                             std::unique_ptr<Expr> value) {
+    Statement stmt;
+    stmt.kind = StatementKind::kAssign;
+    stmt.assign.lhs = name;
+    stmt.assign.rhs = std::move(value);
+    stmt.assign.nonblocking = false;
+    return stmt;
+  }
+
+  /// The table as code. A sequential primitive looks at one input after the
+  /// other: only the one that has changed can be an edge, rows without an edge
+  /// go before those with one, and what no row covers is x.
   bool LowerUdpToModule(const UdpInfo& info, Module* module) {
     if (!module) {
       return false;
     }
-    bool sequential = info.output_is_reg || info.sequential;
+    const bool sequential = info.output_is_reg || info.sequential;
+    auto add_reg = [&](const std::string& name) {
+      AddOrUpdateNet(module, name, NetType::kReg, 1, false,
+                     std::shared_ptr<Expr>(), std::shared_ptr<Expr>(), {});
+    };
     if (!info.output_is_reg) {
-      AddOrUpdateNet(module, info.output, NetType::kReg, info.output_width,
-                     false, std::shared_ptr<Expr>(), std::shared_ptr<Expr>(),
-                     {});
+      add_reg(info.output);
     }
-
-    std::vector<std::string> prev_names(info.inputs.size());
-    bool needs_prev = false;
-    for (size_t i = 0; i < info.inputs.size(); ++i) {
-      if (i < info.input_has_edge.size() && info.input_has_edge[i]) {
-        prev_names[i] = "__udp_prev_" + info.inputs[i];
-        AddOrUpdateNet(module, prev_names[i], NetType::kReg, 1, false,
-                       std::shared_ptr<Expr>(), std::shared_ptr<Expr>(), {});
-        needs_prev = true;
-      }
-    }
-
-    if (sequential || needs_prev) {
-      AlwaysBlock init;
-      init.edge = EdgeKind::kInitial;
-      init.clock = "initial";
-      init.is_synthesized = true;
-      if (sequential) {
-        Statement init_out;
-        init_out.kind = StatementKind::kAssign;
-        init_out.assign.lhs = info.output;
-        init_out.assign.rhs =
-            MakeUdpLiteral(info.has_initial ? info.initial_value : 'x', 1);
-        init_out.assign.nonblocking = false;
-        init.statements.push_back(std::move(init_out));
-      }
-      for (const auto& prev_name : prev_names) {
-        if (prev_name.empty()) {
-          continue;
-        }
-        Statement init_prev;
-        init_prev.kind = StatementKind::kAssign;
-        init_prev.assign.lhs = prev_name;
-        init_prev.assign.rhs = MakeUdpLiteral('x', 1);
-        init_prev.assign.nonblocking = false;
-        init.statements.push_back(std::move(init_prev));
-      }
-      if (!init.statements.empty()) {
-        module->always_blocks.push_back(std::move(init));
-      }
-    }
-
+    const size_t count = info.inputs.size();
     AlwaysBlock block;
     block.edge = EdgeKind::kCombinational;
     block.sensitivity = "*";
     block.is_synthesized = true;
-    if (!sequential) {
-      Statement init_assign;
-      init_assign.kind = StatementKind::kAssign;
-      init_assign.assign.lhs = info.output;
-      init_assign.assign.rhs = MakeUdpLiteral('x', 1);
-      init_assign.assign.nonblocking = false;
-      block.statements.push_back(std::move(init_assign));
-    }
 
-    Statement* last_if = nullptr;
-    for (const auto& row : info.rows) {
-      std::unique_ptr<Expr> cond;
-      for (size_t i = 0; i < info.inputs.size(); ++i) {
-        const std::string& input = info.inputs[i];
-        const UdpPattern& pattern = row.inputs[i];
-        const std::string& prev = prev_names[i];
-        auto part = BuildUdpMatchExpr(input, pattern, prev);
-        if (!part) {
-          continue;
-        }
-        if (cond) {
-          cond = MakeBinary('A', std::move(cond), std::move(part));
-        } else {
-          cond = std::move(part);
-        }
-      }
-      if (row.has_current) {
-        UdpPattern state_pattern;
-        state_pattern.value = row.current;
-        auto state_cond =
-            BuildUdpMatchExpr(info.output, state_pattern, std::string());
-        if (state_cond) {
-          if (cond) {
-            cond = MakeBinary('A', std::move(cond), std::move(state_cond));
-          } else {
-            cond = std::move(state_cond);
+    // if (first row) ... else if (second row) ...
+    auto choose = [&](const std::vector<std::string>& levels, int edge_input,
+                      const std::string& before) {
+      std::vector<Statement> rows;
+      rows.push_back(UdpAssign(info.output, MakeUdpLiteral('x', 1)));
+      for (int pass = 1; pass >= 0; --pass) {  // edge rows are asked last
+        for (size_t r = info.rows.size(); r-- > 0;) {
+          const UdpRow& row = info.rows[r];
+          int edge_at = -1;
+          std::unique_ptr<Expr> fits;
+          for (size_t i = 0; i < count; ++i) {
+            const UdpPattern& pattern = row.inputs[i];
+            if (pattern.is_edge) {
+              edge_at = static_cast<int>(i);
+              fits = UdpBoth(std::move(fits),
+                             UdpEdge(before, levels[i], pattern));
+            } else {
+              fits = UdpBoth(std::move(fits), UdpFits(levels[i], pattern.value));
+            }
           }
+          if ((edge_at >= 0) != (pass == 1) ||
+              (edge_at >= 0 && edge_at != edge_input)) {
+            continue;
+          }
+          if (row.has_current) {
+            fits = UdpBoth(std::move(fits), UdpFits(info.output, row.current));
+          }
+          std::vector<Statement> result;
+          if (row.output != '-') {
+            result.push_back(
+                UdpAssign(info.output, MakeUdpLiteral(row.output, 1)));
+          }
+          if (!fits) {
+            rows = std::move(result);
+            continue;
+          }
+          Statement choice;
+          choice.kind = StatementKind::kIf;
+          choice.condition = std::move(fits);
+          choice.then_branch = std::move(result);
+          choice.else_branch = std::move(rows);
+          rows.clear();
+          rows.push_back(std::move(choice));
         }
       }
+      return rows;
+    };
 
-      Statement row_stmt;
-      row_stmt.kind = StatementKind::kIf;
-      if (!cond) {
-        row_stmt.condition = MakeNumberExpr(1u);
-      } else {
-        row_stmt.condition = std::move(cond);
-      }
-      if (row.output != '-') {
-        Statement assign;
-        assign.kind = StatementKind::kAssign;
-        assign.assign.lhs = info.output;
-        assign.assign.rhs = MakeUdpLiteral(row.output, 1);
-        assign.assign.nonblocking = false;
-        row_stmt.then_branch.push_back(std::move(assign));
-      }
-
-      if (!last_if) {
-        block.statements.push_back(std::move(row_stmt));
-        last_if = &block.statements.back();
-      } else {
-        last_if->else_branch.push_back(std::move(row_stmt));
-        last_if = &last_if->else_branch.back();
-      }
-      if (!cond) {
-        break;
-      }
+    if (!sequential) {
+      block.statements = choose(info.inputs, -1, std::string());
+      module->always_blocks.push_back(std::move(block));
+      return true;
     }
 
-    for (size_t i = 0; i < info.inputs.size(); ++i) {
-      if (prev_names[i].empty()) {
-        continue;
-      }
-      Statement update_prev;
-      update_prev.kind = StatementKind::kAssign;
-      update_prev.assign.lhs = prev_names[i];
-      update_prev.assign.rhs = MakeIdentifierExpr(info.inputs[i]);
-      update_prev.assign.nonblocking = false;
-      block.statements.push_back(std::move(update_prev));
+    AlwaysBlock init;
+    init.edge = EdgeKind::kInitial;
+    init.clock = "initial";
+    init.is_synthesized = true;
+    init.statements.push_back(UdpAssign(
+        info.output,
+        MakeUdpLiteral(info.has_initial ? info.initial_value : 'x', 1)));
+    std::vector<std::string> seen(count);
+    for (size_t i = 0; i < count; ++i) {
+      seen[i] = "__gpga_held_udp_" + info.inputs[i];
+      add_reg(seen[i]);
+      init.statements.push_back(UdpAssign(seen[i], MakeUdpLiteral('x', 1)));
     }
-
+    module->always_blocks.push_back(std::move(init));
+    const std::string before = "__gpga_held_udp__before";
+    const std::string now = "__gpga_held_udp__now";
+    add_reg(before);
+    add_reg(now);
+    for (size_t i = 0; i < count; ++i) {
+      // "a & a" is a, with x for z.
+      block.statements.push_back(UdpAssign(
+          now, MakeBinary('&', MakeIdentifierExpr(info.inputs[i]),
+                          MakeIdentifierExpr(info.inputs[i]))));
+      Statement changed;
+      changed.kind = StatementKind::kIf;
+      changed.condition = MakeUnaryExpr(
+          '!', MakeBinary('C', MakeIdentifierExpr(now),
+                          MakeIdentifierExpr(seen[i])));
+      changed.then_branch.push_back(
+          UdpAssign(before, MakeIdentifierExpr(seen[i])));
+      changed.then_branch.push_back(
+          UdpAssign(seen[i], MakeIdentifierExpr(now)));
+      for (auto& row : choose(seen, static_cast<int>(i), before)) {
+        changed.then_branch.push_back(std::move(row));
+      }
+      block.statements.push_back(std::move(changed));
+    }
     module->always_blocks.push_back(std::move(block));
     return true;
   }
@@ -4749,9 +4843,7 @@ class Parser {
 
   bool ParseFunction(Module* module, bool automatic_prefix) {
     Function func;
-    if (!automatic_prefix && MatchKeyword("automatic")) {
-      // automatic functions are treated like static in v0.
-    }
+    func.is_automatic = automatic_prefix || MatchKeyword("automatic");
     bool is_signed = false;
     bool is_real = false;
     int width = 1;
@@ -4837,6 +4929,11 @@ class Parser {
     func.msb_expr = msb_expr;
     func.lsb_expr = lsb_expr;
 
+    const auto outer_scopes = std::move(local_scopes_);
+    local_scopes_.clear();
+    EnterScope(name);
+    local_names_ = &func.block_nets;
+    current_function_ = &func;
     bool saw_statement = false;
     bool saw_endfunction = false;
     while (!IsAtEnd()) {
@@ -4899,6 +4996,9 @@ class Parser {
       ErrorHere("function missing body");
       return false;
     }
+    local_names_ = nullptr;
+    current_function_ = nullptr;
+    local_scopes_ = outer_scopes;
     MaybeSetFunctionBodyExpr(&func);
     module->functions.push_back(std::move(func));
     return true;
@@ -5067,7 +5167,8 @@ class Parser {
         ErrorHere("arrayed reg locals not supported in functions");
         return false;
       }
-      if (!AddFunctionLocal(func, name, width, is_signed, false)) {
+      if (!AddFunctionLocal(func, name, width, is_signed, false, range_msb,
+                            range_lsb)) {
         return false;
       }
       if (MatchSymbol(",")) {
@@ -5124,7 +5225,9 @@ class Parser {
   }
 
   bool AddFunctionLocal(Function* func, const std::string& name, int width,
-                        bool is_signed, bool is_real) {
+                        bool is_signed, bool is_real,
+                        const std::shared_ptr<Expr>& msb_expr = nullptr,
+                        const std::shared_ptr<Expr>& lsb_expr = nullptr) {
     if (!func) {
       return false;
     }
@@ -5132,10 +5235,14 @@ class Parser {
       ErrorHere("function local '" + name + "' redeclares function name");
       return false;
     }
-    for (const auto& arg : func->args) {
-      if (arg.name == name) {
-        ErrorHere("function local '" + name + "' redeclares argument");
-        return false;
+    for (auto& arg : func->args) {
+      if (arg.name == name) {  // "input a; reg [7:0] a;"
+        arg.width = width;
+        arg.is_signed = is_signed;
+        arg.is_real = is_real;
+        arg.msb_expr = msb_expr;
+        arg.lsb_expr = lsb_expr;
+        return true;
       }
     }
     for (const auto& local : func->locals) {
@@ -5149,6 +5256,8 @@ class Parser {
     local.width = width;
     local.is_signed = is_signed;
     local.is_real = is_real;
+    local.msb_expr = msb_expr;
+    local.lsb_expr = lsb_expr;
     func->locals.push_back(std::move(local));
     return true;
   }
@@ -5256,6 +5365,8 @@ class Parser {
       arg.is_real = is_real;
       arg.msb_expr = msb_expr;
       arg.lsb_expr = lsb_expr;
+      arg.name = DeclareLocal(name, width, is_signed, msb_expr, lsb_expr, {},
+                              is_real);
       task->args.push_back(std::move(arg));
       if (MatchSymbol(",")) {
         continue;
@@ -5388,6 +5499,8 @@ class Parser {
       arg.is_real = is_real;
       arg.msb_expr = msb_expr;
       arg.lsb_expr = lsb_expr;
+      arg.name = DeclareLocal(name, width, is_signed, msb_expr, lsb_expr, {},
+                              is_real);
       task->args.push_back(std::move(arg));
       if (saw_spec) {
         current_dir = dir;
@@ -5528,14 +5641,16 @@ class Parser {
     task->name.clear();
     task->args.clear();
     task->body.clear();
-    if (!automatic_prefix && MatchKeyword("automatic")) {
-      // automatic tasks are treated like static in v0.
-    }
+    task->is_automatic = automatic_prefix || MatchKeyword("automatic");
     std::string name;
     if (!ConsumeIdentifier(&name)) {
       ErrorHere("expected task name after 'task'");
       return false;
     }
+    const auto outer_scopes = std::move(local_scopes_);
+    local_scopes_.clear();
+    EnterScope(name);
+    local_names_ = &task->nets;
     if (MatchSymbol("(")) {
       if (!MatchSymbol(")")) {
         if (!ParseTaskAnsiArgList(task)) {
@@ -5619,6 +5734,8 @@ class Parser {
       ErrorHere("expected 'endtask'");
       return false;
     }
+    local_names_ = nullptr;
+    local_scopes_ = outer_scopes;
     return true;
   }
 
@@ -6358,6 +6475,10 @@ class Parser {
   struct ParamTypeHint {
     bool has_type = false;
     bool is_real = false;
+    bool is_signed = false;
+    int width = 0;
+    std::shared_ptr<Expr> msb_expr;
+    std::shared_ptr<Expr> lsb_expr;
   };
 
   bool ParseParameterList(Module* module) {
@@ -6546,17 +6667,31 @@ class Parser {
                           ParamTypeHint* type_hint) {
     bool param_is_real = false;
     bool saw_type = false;
+    bool param_is_signed = false;
+    int param_width = 0;
     while (true) {
       if (MatchKeyword("real") || MatchKeyword("realtime")) {
         param_is_real = true;
         saw_type = true;
         continue;
       }
-      if (MatchKeyword("integer") || MatchKeyword("time")) {
+      if (MatchKeyword("integer")) {
+        param_width = 32;
+        param_is_signed = true;
         saw_type = true;
         continue;
       }
-      if (MatchKeyword("signed") || MatchKeyword("unsigned")) {
+      if (MatchKeyword("time")) {
+        param_width = 64;
+        saw_type = true;
+        continue;
+      }
+      if (MatchKeyword("signed")) {
+        param_is_signed = true;
+        saw_type = true;
+        continue;
+      }
+      if (MatchKeyword("unsigned")) {
         saw_type = true;
         continue;
       }
@@ -6571,8 +6706,13 @@ class Parser {
       Advance();
       saw_type = true;
     }
-    if (!saw_type && type_hint && type_hint->has_type) {
+    const bool same_type =
+        !saw_type && type_hint && type_hint->has_type &&
+        !(Peek().kind == TokenKind::kSymbol && Peek().text == "[");
+    if (same_type) {
       param_is_real = type_hint->is_real;
+      param_is_signed = type_hint->is_signed;
+      param_width = type_hint->width;
     }
     int width = param_is_real ? 64 : 1;
     std::shared_ptr<Expr> range_msb;
@@ -6584,6 +6724,13 @@ class Parser {
     if (param_is_real && had_range) {
       ErrorHere("real parameter cannot use packed ranges");
       return false;
+    }
+    if (had_range) {
+      param_width = width;
+      saw_type = true;
+    } else if (same_type) {
+      range_msb = type_hint->msb_expr;
+      range_lsb = type_hint->lsb_expr;
     }
     std::string name;
     if (!ConsumeIdentifier(&name)) {
@@ -6609,6 +6756,12 @@ class Parser {
     if (!expr) {
       return false;
     }
+    if (overrides_ && !is_local && !is_specparam) {
+      auto it = overrides_->find(name);
+      if (it != overrides_->end()) {
+        expr = CloneExpr(*it->second);
+      }
+    }
     if (!is_specparam && ExprUsesSpecparam(*expr)) {
       if (options_.strict_1364) {
         diagnostics_->Add(Severity::kError,
@@ -6632,7 +6785,20 @@ class Parser {
       }
     } else {
       int64_t value = 0;
+      if (const std::string* text = TextOf(*expr)) {
+        const std::string copy = *text;
+        current_texts_[name] = copy;
+      }
       if (TryEvalConstExpr(*expr, &value)) {
+        const int bits = range_msb && range_lsb ? width : param_width;
+        if (bits > 0 && bits < 64) {  // the declared type decides
+          const uint64_t mask = (1ull << bits) - 1u;
+          uint64_t cut = static_cast<uint64_t>(value) & mask;
+          if (param_is_signed && ((cut >> (bits - 1)) & 1u) != 0u) {
+            cut |= ~mask;
+          }
+          value = static_cast<int64_t>(cut);
+        }
         current_params_[name] = value;
       }
     }
@@ -6642,10 +6808,21 @@ class Parser {
     param.value = std::move(expr);
     param.is_local = is_local;
     param.is_real = param_is_real;
+    if (!param_is_real) {
+      param.is_signed = param_is_signed;
+      param.has_sign = param_is_signed;
+      param.width = param_width;
+      param.msb_expr = range_msb;
+      param.lsb_expr = range_lsb;
+    }
     module->parameters.push_back(std::move(param));
     if (saw_type && type_hint) {
       type_hint->has_type = true;
       type_hint->is_real = param_is_real;
+      type_hint->is_signed = param_is_signed;
+      type_hint->width = param_width;
+      type_hint->msb_expr = range_msb;
+      type_hint->lsb_expr = range_lsb;
     }
     return true;
   }
@@ -6898,23 +7075,8 @@ class Parser {
         }
         array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
       }
-      if (current_module_) {
-        for (const auto& port : current_module_->ports) {
-          if (port.name == name) {
-            ErrorHere("local integer redeclares port '" + name + "'");
-            return false;
-          }
-        }
-        for (const auto& net : current_module_->nets) {
-          if (net.name == name) {
-            ErrorHere("local integer redeclares net '" + name + "'");
-            return false;
-          }
-        }
-      }
-      AddOrUpdateNet(current_module_, name, NetType::kWire, width, is_signed,
-                     std::shared_ptr<Expr>(), std::shared_ptr<Expr>(),
-                     array_dims);
+      name = DeclareLocal(name, width, is_signed, std::shared_ptr<Expr>(),
+                          std::shared_ptr<Expr>(), array_dims, false);
       if (MatchSymbol("=")) {
         if (!array_dims.empty()) {
           ErrorHere("integer array initializer not supported");
@@ -6977,23 +7139,8 @@ class Parser {
         }
         array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
       }
-      if (current_module_) {
-        for (const auto& port : current_module_->ports) {
-          if (port.name == name) {
-            ErrorHere("local time redeclares port '" + name + "'");
-            return false;
-          }
-        }
-        for (const auto& net : current_module_->nets) {
-          if (net.name == name) {
-            ErrorHere("local time redeclares net '" + name + "'");
-            return false;
-          }
-        }
-      }
-      AddOrUpdateNet(current_module_, name, NetType::kWire, width, is_signed,
-                     std::shared_ptr<Expr>(), std::shared_ptr<Expr>(),
-                     array_dims);
+      name = DeclareLocal(name, width, is_signed, std::shared_ptr<Expr>(),
+                          std::shared_ptr<Expr>(), array_dims, false);
       if (MatchSymbol("=")) {
         if (!array_dims.empty()) {
           ErrorHere("time array initializer not supported");
@@ -7051,23 +7198,8 @@ class Parser {
         }
         array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
       }
-      if (current_module_) {
-        for (const auto& port : current_module_->ports) {
-          if (port.name == name) {
-            ErrorHere("local real redeclares port '" + name + "'");
-            return false;
-          }
-        }
-        for (const auto& net : current_module_->nets) {
-          if (net.name == name) {
-            ErrorHere("local real redeclares net '" + name + "'");
-            return false;
-          }
-        }
-      }
-      AddOrUpdateNet(current_module_, name, NetType::kWire, width, is_signed,
-                     std::shared_ptr<Expr>(), std::shared_ptr<Expr>(),
-                     array_dims, true);
+      name = DeclareLocal(name, width, is_signed, std::shared_ptr<Expr>(),
+                          std::shared_ptr<Expr>(), array_dims, true);
       if (MatchSymbol("=")) {
         if (!array_dims.empty()) {
           ErrorHere("real array initializer not supported");
@@ -7133,27 +7265,8 @@ class Parser {
         }
         array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
       }
-      bool existing = false;
-      if (current_module_) {
-        for (const auto& port : current_module_->ports) {
-          if (port.name == name) {
-            existing = true;
-            break;
-          }
-        }
-        if (!existing) {
-          for (const auto& net : current_module_->nets) {
-            if (net.name == name) {
-              existing = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!existing) {
-        AddOrUpdateNet(current_module_, name, NetType::kWire, width, is_signed,
-                       range_msb, range_lsb, array_dims);
-      }
+      name = DeclareLocal(name, width, is_signed, range_msb, range_lsb,
+                          array_dims, false);
       if (MatchSymbol("=")) {
         if (!array_dims.empty()) {
           ErrorHere("reg array initializer not supported");
@@ -7702,7 +7815,191 @@ class Parser {
         return net.width;
       }
     }
+    if (current_function_) {
+      if (current_function_->name == name) {
+        return current_function_->width;
+      }
+      for (const auto& arg : current_function_->args) {
+        if (arg.name == name) {
+          return arg.width;
+        }
+      }
+      for (const auto& var : current_function_->locals) {
+        if (var.name == name) {
+          return var.width;
+        }
+      }
+    }
     return -1;
+  }
+
+  static bool HasNames(const Expr* expr) {
+    if (!expr) {
+      return false;
+    }
+    std::unordered_set<std::string> names;
+    CollectIdentifiersForWidth(*expr, &names);
+    return !names.empty();
+  }
+
+  static void CollectIdentifiersForWidth(
+      const Expr& expr, std::unordered_set<std::string>* names) {
+    if (expr.kind == ExprKind::kIdentifier || expr.kind == ExprKind::kCall) {
+      names->insert(expr.ident);
+    }
+    for (const auto* part :
+         {&expr.operand, &expr.lhs, &expr.rhs, &expr.condition, &expr.then_expr,
+          &expr.else_expr, &expr.base, &expr.index, &expr.msb_expr,
+          &expr.lsb_expr, &expr.repeat_expr}) {
+      if (*part) {
+        CollectIdentifiersForWidth(**part, names);
+      }
+    }
+    for (const auto& element : expr.elements) {
+      CollectIdentifiersForWidth(*element, names);
+    }
+  }
+
+  /// The bits from `lsb` to `msb`, counted when the parameters are known.
+  std::unique_ptr<Expr> SpanExpr(const Expr& msb, const Expr& lsb) {
+    return MakeBinary(
+        '+',
+        MakeTernaryExpr(MakeBinary('>', CloneExprSimple(msb),
+                                   CloneExprSimple(lsb)),
+                        MakeBinary('-', CloneExprSimple(msb),
+                                   CloneExprSimple(lsb)),
+                        MakeBinary('-', CloneExprSimple(lsb),
+                                   CloneExprSimple(msb))),
+        MakeNumberExpr(1u));
+  }
+
+  /// The width of a declared signal if a parameter has a say in it.
+  std::unique_ptr<Expr> ParametricWidth(const std::string& name) {
+    auto from = [&](const std::shared_ptr<Expr>& msb,
+                    const std::shared_ptr<Expr>& lsb) -> std::unique_ptr<Expr> {
+      return msb && lsb && (HasNames(msb.get()) || HasNames(lsb.get()))
+                 ? SpanExpr(*msb, *lsb)
+                 : nullptr;
+    };
+    if (!current_module_) {
+      return nullptr;
+    }
+    for (const auto& net : current_module_->nets) {
+      if (net.name == name) {
+        return from(net.msb_expr, net.lsb_expr);
+      }
+    }
+    for (const auto& port : current_module_->ports) {
+      if (port.name == name) {
+        return from(port.msb_expr, port.lsb_expr);
+      }
+    }
+    if (current_function_) {
+      if (current_function_->name == name) {
+        return from(current_function_->msb_expr, current_function_->lsb_expr);
+      }
+      for (const auto& arg : current_function_->args) {
+        if (arg.name == name) {
+          return from(arg.msb_expr, arg.lsb_expr);
+        }
+      }
+      for (const auto& var : current_function_->locals) {
+        if (var.name == name) {
+          return from(var.msb_expr, var.lsb_expr);
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  /// The width of one part of a concatenation that is assigned to; none if it
+  /// is a plain number.
+  std::unique_ptr<Expr> ParametricTargetWidth(const Expr& target) {
+    if (target.kind == ExprKind::kIdentifier) {
+      return ParametricWidth(target.ident);
+    }
+    if (target.kind == ExprKind::kSelect && target.has_range &&
+        !target.indexed_range && target.msb_expr && target.lsb_expr &&
+        (HasNames(target.msb_expr.get()) || HasNames(target.lsb_expr.get()))) {
+      return SpanExpr(*target.msb_expr, *target.lsb_expr);
+    }
+    if (target.kind == ExprKind::kIndex && IsArrayIndexExpr(target)) {
+      const Expr* base = &target;
+      while (base->kind == ExprKind::kIndex) {
+        base = base->base.get();
+      }
+      return ParametricWidth(base->ident);
+    }
+    return nullptr;
+  }
+
+  /// "{a, b} = rhs": what part number `index` gets. Elaboration replaces the
+  /// call when it knows the widths.
+  std::unique_ptr<Expr> MakePartCall(
+      const Expr& rhs, size_t index,
+      const std::vector<std::unique_ptr<Expr>>& widths) {
+    auto call = std::make_unique<Expr>();
+    call->kind = ExprKind::kCall;
+    call->ident = "$gpga_part";
+    call->call_args.push_back(CloneExprSimple(rhs));
+    call->call_args.push_back(MakeNumberExpr(index));
+    for (const auto& width : widths) {
+      call->call_args.push_back(CloneExprSimple(*width));
+    }
+    return call;
+  }
+
+  /// What stands behind the name in "assign w[2][W-1:0] = ...".
+  bool ParseAssignSelects(const std::string& name,
+                          std::vector<std::shared_ptr<Expr>>* elements,
+                          bool* has_range, bool* is_range,
+                          std::unique_ptr<Expr>* msb,
+                          std::unique_ptr<Expr>* lsb) {
+    int dims = IsArrayName(name) ? ArrayDimCount(name) : 0;
+    while (MatchSymbol("[")) {
+      if (*has_range) {
+        ErrorHere("too many selects in assign target");
+        return false;
+      }
+      std::unique_ptr<Expr> first = ParseExpr();
+      if (!first) {
+        return false;
+      }
+      if (dims > 0) {
+        --dims;
+        elements->push_back(std::shared_ptr<Expr>(first.release()));
+      } else if (MatchSymbol("+:") || MatchSymbol("-:")) {
+        const bool down = Previous().text == "-:";
+        std::unique_ptr<Expr> width = ParseExpr();
+        if (!width) {
+          return false;
+        }
+        auto other = MakeBinary(
+            '-', MakeBinary(down ? '-' : '+', CloneExprSimple(*first),
+                            std::move(width)),
+            down ? MakeBinary('-', MakeNumberExpr(0u), MakeNumberExpr(1u))
+                 : MakeNumberExpr(1u));
+        *msb = down ? std::move(first) : std::move(other);
+        *lsb = down ? std::move(other) : std::move(first);
+        *has_range = *is_range = true;
+      } else if (MatchSymbol(":")) {
+        *msb = std::move(first);
+        *lsb = ParseExpr();
+        if (!*lsb) {
+          return false;
+        }
+        *has_range = *is_range = true;
+      } else {
+        *lsb = CloneExprSimple(*first);
+        *msb = std::move(first);
+        *has_range = true;
+      }
+      if (!MatchSymbol("]")) {
+        ErrorHere("expected ']' after select");
+        return false;
+      }
+    }
+    return true;
   }
 
   template <typename Renames, typename Consts>
@@ -7740,8 +8037,18 @@ class Parser {
       const std::unordered_map<std::string, int64_t>& consts) {
     if (expr.kind == ExprKind::kIdentifier) {
       auto cit = consts.find(expr.ident);
-      if (cit != consts.end()) {
-        return MakeNumberExpr(static_cast<uint64_t>(cit->second));
+      if (cit != consts.end()) {  // a genvar is an integer
+        const int64_t value = cit->second;
+        auto number =
+            MakeNumberExpr(static_cast<uint64_t>(value < 0 ? -value : value));
+        if (value <= 0x7FFFFFFF && value >= -0x7FFFFFFF) {
+          number->value_bits = number->number;
+          number->number_width = 32;
+          number->has_width = true;
+          number->is_signed = true;
+        }
+        return value < 0 ? MakeUnaryExpr('-', std::move(number))
+                         : std::move(number);
       }
       std::string renamed = RenameIdent(expr.ident, renames);
       if (renamed != expr.ident) {
@@ -7754,6 +8061,7 @@ class Parser {
     auto out = std::make_unique<Expr>();
     out->kind = expr.kind;
     out->ident = expr.ident;
+    out->string_value = expr.string_value;
     out->number = expr.number;
     out->value_bits = expr.value_bits;
     out->x_bits = expr.x_bits;
@@ -7958,56 +8266,10 @@ class Parser {
     assign.strength1 = strength1;
     assign.has_strength = has_strength;
     assign.delay = delay;
-    if (MatchSymbol("[")) {
-      std::unique_ptr<Expr> msb_expr = ParseExpr();
-      if (!msb_expr) {
-        return false;
-      }
-      if (MatchSymbol("+:") || MatchSymbol("-:")) {
-        bool indexed_desc = (Previous().text == "-:");
-        std::unique_ptr<Expr> width_expr = ParseExpr();
-        if (!width_expr) {
-          return false;
-        }
-        int64_t width_value = 0;
-        if (!EvalConstExpr(*width_expr, &width_value) || width_value <= 0) {
-          ErrorHere("indexed part select width must be constant");
-          return false;
-        }
-        auto base_clone = CloneExprSimple(*msb_expr);
-        auto width_minus = MakeNumberExpr(
-            static_cast<uint64_t>(width_value - 1));
-        if (indexed_desc) {
-          assign.lhs_has_range = true;
-          assign.lhs_is_range = true;
-          assign.lhs_msb_expr = std::move(msb_expr);
-          assign.lhs_lsb_expr = MakeBinary('-', std::move(base_clone),
-                                           std::move(width_minus));
-        } else {
-          assign.lhs_has_range = true;
-          assign.lhs_is_range = true;
-          assign.lhs_lsb_expr = std::move(msb_expr);
-          assign.lhs_msb_expr = MakeBinary('+', std::move(base_clone),
-                                           std::move(width_minus));
-        }
-      } else if (MatchSymbol(":")) {
-        std::unique_ptr<Expr> lsb_expr = ParseExpr();
-        if (!lsb_expr) {
-          return false;
-        }
-        assign.lhs_has_range = true;
-        assign.lhs_is_range = true;
-        assign.lhs_msb_expr = std::move(msb_expr);
-        assign.lhs_lsb_expr = std::move(lsb_expr);
-      } else {
-        assign.lhs_has_range = true;
-        assign.lhs_is_range = false;
-        assign.lhs_msb_expr = std::move(msb_expr);
-      }
-      if (!MatchSymbol("]")) {
-        ErrorHere("expected ']' after select");
-        return false;
-      }
+    if (!ParseAssignSelects(lhs, &assign.lhs_elements, &assign.lhs_has_range,
+                            &assign.lhs_is_range, &assign.lhs_msb_expr,
+                            &assign.lhs_lsb_expr)) {
+      return false;
     }
     if (!MatchSymbol("=")) {
       ErrorHere("expected '=' in assign");
@@ -8895,8 +9157,8 @@ class Parser {
           const auto& decl = item.net;
           std::string name = prefix + decl.name;
           AddOrUpdateNet(module, name, decl.type, decl.width, decl.is_signed,
-                         decl.msb_expr, decl.lsb_expr, decl.array_dims, false,
-                         decl.charge);
+                         decl.msb_expr, decl.lsb_expr, decl.array_dims,
+                         decl.is_real, decl.charge);
           SetNetDelay(module, name, decl.type,
                       CloneDelayGenerate(decl.delay, ctx.renames, ctx.consts));
           AddImplicitNetDriver(module, name, decl.type);
@@ -8939,6 +9201,16 @@ class Parser {
             assign.lhs_has_range = true;
             assign.lhs_msb = static_cast<int>(msb);
             assign.lhs_lsb = static_cast<int>(lsb);
+            assign.lhs_msb_expr = CloneExprGenerate(*gen_assign.lhs_msb_expr,
+                                                    ctx.renames, ctx.consts);
+            assign.lhs_lsb_expr = CloneExprGenerate(
+                gen_assign.lhs_is_range ? *gen_assign.lhs_lsb_expr
+                                        : *gen_assign.lhs_msb_expr,
+                ctx.renames, ctx.consts);
+          }
+          for (const auto& element : gen_assign.lhs_elements) {
+            assign.lhs_elements.push_back(
+                CloneExprGenerate(*element, ctx.renames, ctx.consts));
           }
           if (gen_assign.rhs) {
             assign.rhs =
@@ -8995,8 +9267,13 @@ class Parser {
         case GenerateItem::Kind::kTask: {
           Task cloned;
           cloned.name = RenameIdent(item.task.name, ctx.renames);
+          cloned.is_automatic = item.task.is_automatic;
+          for (const auto& net : item.task.nets) {
+            cloned.nets.push_back(RenameIdent(net, ctx.renames));
+          }
           for (const auto& arg : item.task.args) {
             TaskArg out_arg = arg;
+            out_arg.name = RenameIdent(arg.name, ctx.renames);
             if (arg.msb_expr) {
               auto msb = CloneExprGenerate(*arg.msb_expr, ctx.renames,
                                            ctx.consts);
@@ -9091,11 +9368,9 @@ class Parser {
           if (!gen_if.then_block || !gen_if.condition) {
             break;
           }
-          const bool uses_overridable =
-              ExprUsesOverridableParam(*gen_if.condition, *module);
+          // Other parameters are another module (see SpecializeModules).
           int64_t cond_value = 0;
-          if (!uses_overridable &&
-              EvalConstExprWithContext(*gen_if.condition, ctx, &cond_value)) {
+          if (EvalConstExprWithContext(*gen_if.condition, ctx, &cond_value)) {
             const GenerateBlock* chosen =
                 (cond_value != 0) ? gen_if.then_block.get()
                                   : (gen_if.has_else ? gen_if.else_block.get()
@@ -9146,7 +9421,9 @@ class Parser {
             break;
           }
           ConstBits case_bits;
-          if (!EvalConstBitsWithContext(*gen_case.expr, ctx, &case_bits)) {
+          const std::string* case_text = TextOf(*gen_case.expr);
+          if (!case_text &&
+              !EvalConstBitsWithContext(*gen_case.expr, ctx, &case_bits)) {
             ErrorHere("generate case expression must be constant");
             return false;
           }
@@ -9157,6 +9434,14 @@ class Parser {
             }
             for (const auto& label : case_item.labels) {
               ConstBits label_bits;
+              if (case_text) {
+                const std::string* label_text = label ? TextOf(*label) : nullptr;
+                if (label_text && *label_text == *case_text) {
+                  chosen = case_item.body.get();
+                  break;
+                }
+                continue;
+              }
               if (!label ||
                   !EvalConstBitsWithContext(*label, ctx, &label_bits)) {
                 ErrorHere("generate case label must be constant");
@@ -9577,7 +9862,31 @@ class Parser {
     return true;
   }
 
+  /// The variables that tasks and blocks inside a generate block declare are
+  /// nets of that block, so that each of its copies has its own.
   bool ParseGenerateItem(GenerateBlock* out_block, GenvarScope* genvars) {
+    std::vector<GeneratedNetDecl> locals;
+    auto* outer = generate_locals_;
+    generate_locals_ = &locals;
+    std::vector<GenerateItem> before = std::move(out_block->items);
+    out_block->items.clear();
+    const bool good = ParseGenerateItemBody(out_block, genvars);
+    generate_locals_ = outer;
+    for (auto& decl : locals) {
+      GenerateItem item;
+      item.kind = GenerateItem::Kind::kNet;
+      template_nets_.insert(decl.name);
+      item.net = std::move(decl);
+      before.push_back(std::move(item));
+    }
+    for (auto& item : out_block->items) {
+      before.push_back(std::move(item));
+    }
+    out_block->items = std::move(before);
+    return good;
+  }
+
+  bool ParseGenerateItemBody(GenerateBlock* out_block, GenvarScope* genvars) {
     if (MatchSymbol(";")) {
       return true;
     }
@@ -9972,71 +10281,26 @@ class Parser {
         assign.strength1 = strength1;
         assign.has_strength = has_strength;
         assign.delay = delay;
-        if (MatchSymbol("[")) {
-          std::unique_ptr<Expr> msb_expr = ParseExpr();
-          if (!msb_expr) {
+        bool is_range = false;
+        std::unique_ptr<Expr> msb_expr;
+        std::unique_ptr<Expr> lsb_expr;
+        if (!ParseAssignSelects(lhs, &assign.lhs_elements,
+                                &assign.lhs_has_range, &is_range, &msb_expr,
+                                &lsb_expr)) {
+          return false;
+        }
+        if (assign.lhs_has_range) {
+          int64_t msb = 0;
+          int64_t lsb = 0;
+          if (!EvalConstExpr(*msb_expr, &msb) ||
+              !EvalConstExpr(*lsb_expr, &lsb)) {
+            ErrorHere("assign select requires constant expressions");
             return false;
           }
-          if (MatchSymbol("+:") || MatchSymbol("-:")) {
-            bool indexed_desc = (Previous().text == "-:");
-            std::unique_ptr<Expr> width_expr = ParseExpr();
-            if (!width_expr) {
-              return false;
-            }
-            int64_t width_value = 0;
-            if (!EvalConstExpr(*width_expr, &width_value) || width_value <= 0) {
-              ErrorHere("assign indexed part select width must be constant");
-              return false;
-            }
-            int64_t base_value = 0;
-            if (!EvalConstExpr(*msb_expr, &base_value)) {
-              ErrorHere("assign indexed part select base must be constant");
-              return false;
-            }
-            int64_t msb = indexed_desc ? base_value
-                                       : (base_value + width_value - 1);
-            int64_t lsb =
-                indexed_desc ? (base_value - width_value + 1) : base_value;
-            if (!MatchSymbol("]")) {
-              ErrorHere("expected ']' after part select");
-              return false;
-            }
-            assign.lhs_has_range = true;
-            assign.lhs_msb = static_cast<int>(msb);
-            assign.lhs_lsb = static_cast<int>(lsb);
-          } else if (MatchSymbol(":")) {
-            std::unique_ptr<Expr> lsb_expr = ParseExpr();
-            if (!lsb_expr) {
-              return false;
-            }
-            int64_t msb = 0;
-            int64_t lsb = 0;
-            if (!EvalConstExpr(*msb_expr, &msb) ||
-                !EvalConstExpr(*lsb_expr, &lsb)) {
-              ErrorHere("assign part select requires constant expressions");
-              return false;
-            }
-            if (!MatchSymbol("]")) {
-              ErrorHere("expected ']' after part select");
-              return false;
-            }
-            assign.lhs_has_range = true;
-            assign.lhs_msb = static_cast<int>(msb);
-            assign.lhs_lsb = static_cast<int>(lsb);
-          } else {
-            int64_t index = 0;
-            if (!EvalConstExpr(*msb_expr, &index)) {
-              ErrorHere("assign bit select requires constant expression");
-              return false;
-            }
-            if (!MatchSymbol("]")) {
-              ErrorHere("expected ']' after bit select");
-              return false;
-            }
-            assign.lhs_has_range = true;
-            assign.lhs_msb = static_cast<int>(index);
-            assign.lhs_lsb = static_cast<int>(index);
-          }
+          assign.lhs_msb = static_cast<int>(msb);
+          assign.lhs_lsb = static_cast<int>(lsb);
+          assign.lhs_msb_expr = std::shared_ptr<Expr>(msb_expr.release());
+          assign.lhs_lsb_expr = std::shared_ptr<Expr>(lsb_expr.release());
         }
       }
       if (!MatchSymbol("=")) {
@@ -10052,6 +10316,15 @@ class Parser {
         int total_width = 0;
         if (!extract_concat_lvalues(*lhs_concat, &lvalues, &total_width)) {
           return false;
+        }
+        std::vector<std::unique_ptr<Expr>> widths;
+        bool parametric = false;
+        for (size_t idx = 0; idx < lvalues.size(); ++idx) {
+          auto width = ParametricTargetWidth(*lhs_concat->elements[idx]);
+          parametric = parametric || width;
+          widths.push_back(width ? std::move(width)
+                                 : MakeNumberExpr(static_cast<uint64_t>(
+                                       lvalues[idx].width)));
         }
         int cursor = total_width;
         for (size_t idx = 0; idx < lvalues.size(); ++idx) {
@@ -10078,7 +10351,16 @@ class Parser {
           part_assign.lhs_msb = lv.msb;
           part_assign.lhs_lsb = lv.lsb;
           part_assign.is_derived = !is_primary || idx > 0;
-          part_assign.rhs = std::move(rhs_slice);
+          part_assign.rhs = parametric ? MakePartCall(*rhs, idx, widths)
+                                       : std::move(rhs_slice);
+          const Expr& element = *lhs_concat->elements[idx];
+          if (element.kind == ExprKind::kSelect && element.msb_expr) {
+            part_assign.lhs_msb_expr = CloneExprSimple(*element.msb_expr);
+            part_assign.lhs_lsb_expr =
+                CloneExprSimple(element.has_range && element.lsb_expr
+                                    ? *element.lsb_expr
+                                    : *element.msb_expr);
+          }
           module->assigns.push_back(std::move(part_assign));
         }
       } else {
@@ -10402,19 +10684,19 @@ class Parser {
       }
       size_t idx = pos_ + 1;
       auto skip_brackets = [&]() -> bool {
-        if (idx >= tokens_.size()) {
+        if (idx >= tokens_->size()) {
           return false;
         }
-        if (tokens_[idx].kind != TokenKind::kSymbol ||
-            tokens_[idx].text != "[") {
+        if ((*tokens_)[idx].kind != TokenKind::kSymbol ||
+            (*tokens_)[idx].text != "[") {
           return true;
         }
         int depth = 0;
-        while (idx < tokens_.size()) {
-          if (tokens_[idx].kind == TokenKind::kSymbol) {
-            if (tokens_[idx].text == "[") {
+        while (idx < tokens_->size()) {
+          if ((*tokens_)[idx].kind == TokenKind::kSymbol) {
+            if ((*tokens_)[idx].text == "[") {
               ++depth;
-            } else if (tokens_[idx].text == "]") {
+            } else if ((*tokens_)[idx].text == "]") {
               --depth;
               if (depth == 0) {
                 ++idx;
@@ -10429,12 +10711,12 @@ class Parser {
       if (!skip_brackets()) {
         return false;
       }
-      while (idx < tokens_.size()) {
-        if (tokens_[idx].kind == TokenKind::kSymbol &&
-            tokens_[idx].text == ".") {
+      while (idx < tokens_->size()) {
+        if ((*tokens_)[idx].kind == TokenKind::kSymbol &&
+            (*tokens_)[idx].text == ".") {
           ++idx;
-          if (idx >= tokens_.size() ||
-              tokens_[idx].kind != TokenKind::kIdentifier) {
+          if (idx >= tokens_->size() ||
+              (*tokens_)[idx].kind != TokenKind::kIdentifier) {
             return false;
           }
           ++idx;
@@ -10445,12 +10727,12 @@ class Parser {
         }
         break;
       }
-      if (idx >= tokens_.size()) {
+      if (idx >= tokens_->size()) {
         return false;
       }
-      if (tokens_[idx].kind == TokenKind::kSymbol &&
-          (tokens_[idx].text == "(" || tokens_[idx].text == ";" ||
-           tokens_[idx].text == ",")) {
+      if ((*tokens_)[idx].kind == TokenKind::kSymbol &&
+          ((*tokens_)[idx].text == "(" || (*tokens_)[idx].text == ";" ||
+           (*tokens_)[idx].text == ",")) {
         return true;
       }
       return false;
@@ -11025,6 +11307,7 @@ class Parser {
       ErrorHere("expected loop variable in for init");
       return false;
     }
+    init_lhs = ResolveLocal(init_lhs);
     if (init_decl) {
       if (current_module_) {
         for (const auto& port : current_module_->ports) {
@@ -11069,6 +11352,7 @@ class Parser {
       ErrorHere("expected loop variable in for step");
       return false;
     }
+    step_lhs = ResolveLocal(step_lhs);
     if (!MatchSymbol("=")) {
       ErrorHere("expected '=' in for step");
       return false;
@@ -11151,6 +11435,7 @@ class Parser {
         return false;
       }
     }
+    EnterScope(stmt.block_label.empty() ? "block" : stmt.block_label);
     while (true) {
       if (MatchKeyword("end")) {
         if (MatchSymbol(":")) {
@@ -11196,6 +11481,7 @@ class Parser {
       }
       stmt.block.push_back(std::move(inner));
     }
+    LeaveScope();
     *out_statement = std::move(stmt);
     return true;
   }
@@ -11513,6 +11799,15 @@ class Parser {
         total_width += lv.width;
         lvalues.push_back(std::move(lv));
       }
+      std::vector<std::unique_ptr<Expr>> widths;
+      bool parametric = false;
+      for (size_t idx = 0; idx < lvalues.size(); ++idx) {
+        auto width = ParametricTargetWidth(*lhs_concat->elements[idx]);
+        parametric = parametric || width;
+        widths.push_back(width ? std::move(width)
+                               : MakeNumberExpr(static_cast<uint64_t>(
+                                     lvalues[idx].width)));
+      }
       int cursor = total_width;
       std::vector<Statement> assigns;
       assigns.reserve(lvalues.size());
@@ -11548,7 +11843,8 @@ class Parser {
         if (lv.lsb_expr) {
           part.lhs_lsb_expr = std::move(lv.lsb_expr);
         }
-        part.rhs = std::move(rhs_slice);
+        part.rhs = parametric ? MakePartCall(*rhs, assigns.size(), widths)
+                              : std::move(rhs_slice);
         part.nonblocking = nonblocking;
         if (delay) {
           part.delay = CloneExprSimple(*delay);
@@ -12108,7 +12404,7 @@ class Parser {
     int bracket_depth = 0;
     int brace_depth = 0;
     int ternary_depth = 0;
-    for (size_t lookahead = 1; pos_ + lookahead < tokens_.size();
+    for (size_t lookahead = 1; pos_ + lookahead < tokens_->size();
          ++lookahead) {
       const Token& token = Peek(lookahead);
       if (token.kind == TokenKind::kEnd) {
@@ -12411,20 +12707,20 @@ class Parser {
   }
 
   std::unique_ptr<Expr> ParseMulDiv() {
-    auto left = ParseUnary();
+    auto left = ParsePower();
     while (true) {
       if (MatchSymbol("*")) {
-        auto right = ParseUnary();
+        auto right = ParsePower();
         left = MakeBinary('*', std::move(left), std::move(right));
         continue;
       }
       if (MatchSymbol("/")) {
-        auto right = ParseUnary();
+        auto right = ParsePower();
         left = MakeBinary('/', std::move(left), std::move(right));
         continue;
       }
       if (MatchSymbol("%")) {
-        auto right = ParseUnary();
+        auto right = ParsePower();
         left = MakeBinary('%', std::move(left), std::move(right));
         continue;
       }
@@ -12434,11 +12730,11 @@ class Parser {
   }
 
   std::unique_ptr<Expr> ParsePower() {
-    auto left = ParsePrimary();
+    auto left = ParseUnary();
     if (!left) {
       return nullptr;
     }
-    if (MatchSymbol2("**")) {
+    while (MatchSymbol2("**")) {
       auto right = ParseUnary();
       if (!right) {
         return nullptr;
@@ -12514,7 +12810,7 @@ class Parser {
       expr->operand = ParseUnary();
       return expr;
     }
-    return ParsePower();
+    return ParsePrimary();
   }
 
   std::unique_ptr<Expr> ParsePrimary() {
@@ -13512,6 +13808,14 @@ class Parser {
     assign.lhs = name;
     assign.has_strength = true;
     assign.is_implicit = true;
+    auto ones = [&]() {  // in every bit of the net
+      auto bit = MakeNumberExpr(1u);
+      bit->value_bits = 1;
+      bit->number_width = 1;
+      bit->has_width = true;
+      bit->is_signed = true;
+      return MakeUnaryExpr('S', std::move(bit));
+    };
     switch (type) {
       case NetType::kTri0:
         assign.rhs = MakeNumberExpr(0u);
@@ -13519,7 +13823,7 @@ class Parser {
         assign.strength1 = Strength::kHighZ;
         break;
       case NetType::kTri1:
-        assign.rhs = MakeNumberExpr(1u);
+        assign.rhs = ones();
         assign.strength0 = Strength::kHighZ;
         assign.strength1 = Strength::kPull;
         break;
@@ -13529,7 +13833,7 @@ class Parser {
         assign.strength1 = Strength::kHighZ;
         break;
       case NetType::kSupply1:
-        assign.rhs = MakeNumberExpr(1u);
+        assign.rhs = ones();
         assign.strength0 = Strength::kHighZ;
         assign.strength1 = Strength::kSupply;
         break;
@@ -13732,9 +14036,9 @@ class Parser {
   }
 
   bool ApplyDirectivesUpTo(int line) {
-    while (directive_pos_ < directives_.size() &&
-           directives_[directive_pos_].line <= line) {
-      if (!ApplyDirective(directives_[directive_pos_])) {
+    while (directive_pos_ < directives_->size() &&
+           (*directives_)[directive_pos_].line <= line) {
+      if (!ApplyDirective((*directives_)[directive_pos_])) {
         return false;
       }
       ++directive_pos_;
@@ -13743,7 +14047,7 @@ class Parser {
   }
 
   std::string path_;
-  std::vector<Token> tokens_;
+  std::shared_ptr<const std::vector<Token>> tokens_;
   Diagnostics* diagnostics_ = nullptr;
   size_t pos_ = 0;
   std::unordered_map<std::string, int64_t> current_params_;
@@ -13752,8 +14056,16 @@ class Parser {
   std::unordered_set<std::string> current_specparams_;
   GenvarScope current_genvars_;
   Module* current_module_ = nullptr;
+  const Function* current_function_ = nullptr;
+  std::unordered_map<std::string, std::string> current_texts_;
+  std::vector<LocalScope> local_scopes_;
+  std::vector<std::string>* local_names_ = nullptr;
+  std::vector<GeneratedNetDecl>* generate_locals_ = nullptr;
+  std::unordered_set<std::string> template_nets_;
   ParseOptions options_;
-  std::vector<DirectiveEvent> directives_;
+  std::shared_ptr<const std::vector<DirectiveEvent>> directives_;
+  const std::unordered_map<std::string, std::shared_ptr<Expr>>* overrides_ =
+      nullptr;
   size_t directive_pos_ = 0;
   NetType default_nettype_ = NetType::kWire;
   bool default_nettype_none_ = false;
@@ -14145,7 +14457,29 @@ class Parser {
     return false;
   }
 
+  /// The text that a constant is, if it is one.
+  const std::string* TextOf(const Expr& expr) const {
+    if (expr.kind == ExprKind::kString) {
+      return &expr.string_value;
+    }
+    if (expr.kind == ExprKind::kIdentifier) {
+      auto it = current_texts_.find(expr.ident);
+      return it == current_texts_.end() ? nullptr : &it->second;
+    }
+    return nullptr;
+  }
+
   bool EvalConstExpr(const Expr& expr, int64_t* out_value) {
+    if (expr.kind == ExprKind::kBinary && expr.lhs && expr.rhs &&
+        (expr.op == 'E' || expr.op == 'N' || expr.op == 'C' ||
+         expr.op == 'W')) {
+      const std::string* lhs = TextOf(*expr.lhs);
+      const std::string* rhs = TextOf(*expr.rhs);
+      if (lhs && rhs) {
+        *out_value = (*lhs == *rhs) == (expr.op == 'E' || expr.op == 'C');
+        return true;
+      }
+    }
     switch (expr.kind) {
       case ExprKind::kNumber:
         if (expr.is_real_literal) {
@@ -14160,9 +14494,18 @@ class Parser {
         }
         *out_value = static_cast<int64_t>(expr.number);
         return true;
-      case ExprKind::kString:
-        ErrorHere("string literal not allowed in constant expression");
-        return false;
+      case ExprKind::kString: {
+        if (expr.string_value.size() > 8u) {
+          ErrorHere("text of more than 8 characters in a constant expression");
+          return false;
+        }
+        uint64_t bits = 0;
+        for (const char c : expr.string_value) {
+          bits = (bits << 8u) | static_cast<unsigned char>(c);
+        }
+        *out_value = static_cast<int64_t>(bits);
+        return true;
+      }
       case ExprKind::kIdentifier: {
         auto it = current_params_.find(expr.ident);
         if (it == current_params_.end()) {
@@ -15002,7 +15345,10 @@ bool ParseVerilogFile(const std::string& path, Program* out_program,
 
   std::ostringstream buffer;
   buffer << file.rdbuf();
-  const std::string raw_text = buffer.str();
+  std::string raw_text = buffer.str();
+  if (raw_text.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+    raw_text.erase(0, 3);  // byte order mark
+  }
   if (raw_text.empty() && !options.allow_empty) {
     diagnostics->Add(Severity::kError,
                      "input file is empty",

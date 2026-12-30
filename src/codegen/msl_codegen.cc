@@ -1755,8 +1755,8 @@ std::string SignedTypeForWidth(int width) {
 // statements depend on ($readmem*) or whose timing matters ($dumpvars starts
 // the VCD exactly here). The issuing process blocks until they are serviced.
 bool SystemTaskBlocksForHost(const std::string& name) {
-  return name == "$readmemh" || name == "$readmemb" || name == "$dumpvars" ||
-         name == "$dumpports";
+  return name == "$readmemh" || name == "$readmemb" || name == "$writememh" ||
+         name == "$writememb" || name == "$dumpvars" || name == "$dumpports";
 }
 
 // Expression that is true when an NBA shadow element differs from its
@@ -2441,6 +2441,66 @@ struct SystemTaskInfo {
 bool IsSystemTaskName(const std::string& name) {
   return !name.empty() && name[0] == '$';
 }
+
+/// Records for the host that one pass over a statement can write at most.
+size_t CountServiceCalls(const Statement& stmt) {
+  std::function<size_t(const Expr*)> calls = [&](const Expr* expr) -> size_t {
+    if (!expr) {
+      return 0u;
+    }
+    size_t count = expr->kind == ExprKind::kCall && IsSystemTaskName(expr->ident);
+    for (const auto* part :
+         {&expr->operand, &expr->lhs, &expr->rhs, &expr->condition,
+          &expr->then_expr, &expr->else_expr, &expr->base, &expr->index,
+          &expr->msb_expr, &expr->lsb_expr, &expr->repeat_expr}) {
+      count += calls(part->get());
+    }
+    for (const auto& element : expr->elements) {
+      count += calls(element.get());
+    }
+    for (const auto& arg : expr->call_args) {
+      count += calls(arg.get());
+    }
+    return count;
+  };
+  size_t count =
+      stmt.kind == StatementKind::kTaskCall && IsSystemTaskName(stmt.task_name);
+  count += calls(stmt.assign.rhs.get()) + calls(stmt.condition.get()) +
+           calls(stmt.while_condition.get()) + calls(stmt.case_expr.get()) +
+           calls(stmt.repeat_count.get());
+  for (const auto& arg : stmt.task_args) {
+    count += calls(arg.get());
+  }
+  for (const auto* body :
+       {&stmt.then_branch, &stmt.else_branch, &stmt.block, &stmt.for_body,
+        &stmt.while_body, &stmt.repeat_body, &stmt.default_branch}) {
+    for (const auto& inner : *body) {
+      count += CountServiceCalls(inner);
+    }
+  }
+  for (const auto& item : stmt.case_items) {
+    for (const auto& inner : item.body) {
+      count += CountServiceCalls(inner);
+    }
+  }
+  return count;
+}
+
+/// Statements that write more records than this are cut into steps, so that a
+/// small ring for them is enough.
+constexpr size_t kServiceCallsPerStep = 8;
+bool SaysTooMuch(const Statement& stmt) {
+  switch (stmt.kind) {
+    case StatementKind::kIf:
+    case StatementKind::kCase:
+    case StatementKind::kFor:
+      return CountServiceCalls(stmt) > kServiceCallsPerStep;
+    default:
+      return false;
+  }
+}
+/// Rounds that a loop makes before the scheduler looks up again.
+constexpr uint32_t kLoopRoundsPerStep = 4096;
 
 bool IsFileSystemFunctionName(const std::string& name) {
   return name == "$fopen" || name == "$fclose" || name == "$fgetc" ||
@@ -5563,6 +5623,7 @@ bool IsSchedulerStatementKind(StatementKind kind) {
     case StatementKind::kEventControl:
     case StatementKind::kWait:
     case StatementKind::kForever:
+    case StatementKind::kWhile:
     case StatementKind::kFork:
     case StatementKind::kDisable:
     case StatementKind::kEventTrigger:
@@ -9298,44 +9359,6 @@ bool BuildSchedulerVmServiceTables(
         }
         continue;
       }
-      if (spec == 's') {
-        if (arg->kind == ExprKind::kIdentifier) {
-          uint32_t id = 0u;
-          if (!string_id_for(arg->ident, &id)) {
-            if (reasons) {
-              std::ostringstream os;
-              os << "arg[" << i << "]: ident_string_id_missing";
-              reasons->push_back(os.str());
-            }
-            return false;
-          }
-          int width = SignalWidth(module, arg->ident);
-          if (width <= 0) {
-            width = 1;
-          }
-          if (!add_ident_arg(id, static_cast<uint32_t>(width), args)) {
-            if (reasons) {
-              std::ostringstream os;
-              os << "arg[" << i << "]: add_ident_arg_failed";
-              reasons->push_back(os.str());
-            }
-            return false;
-          }
-          continue;
-        }
-        if (add_string_expr_arg(*arg, args, reasons, i)) {
-          continue;
-        }
-        if (add_expr_arg(*arg, 0u, args, reasons, i)) {
-          continue;
-        }
-        if (reasons) {
-          std::ostringstream os;
-          os << "arg[" << i << "]: unencodable_%s";
-          reasons->push_back(os.str());
-        }
-        return false;
-      }
       if (arg->kind == ExprKind::kCall && arg->ident == "$time") {
         if (!add_time_arg(false, args)) {
           if (reasons) {
@@ -10888,12 +10911,6 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       fork_child_labels;
   std::vector<std::unique_ptr<Statement>> always_wrappers;
   int next_pid = 0;
-  for (const auto* block : initial_blocks) {
-    procs.push_back(SchedulerVmProcDef{static_cast<uint32_t>(next_pid),
-                                       &block->statements, nullptr});
-    proc_parent.push_back(-1);
-    ++next_pid;
-  }
   always_wrappers.reserve(edge_blocks.size() + comb_blocks.size());
   auto make_edge_wrapper = [&](const AlwaysBlock& block) {
     auto forever_stmt = std::make_unique<Statement>();
@@ -10915,25 +10932,36 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
     return forever_stmt;
   };
   auto make_comb_wrapper = [&](const AlwaysBlock& block) {
-    auto event_stmt = std::make_unique<Statement>();
-    event_stmt->kind = StatementKind::kEventControl;
-    event_stmt->event_edge = EventEdgeKind::kAny;
-    event_stmt->event_body.reserve(block.statements.size());
+    auto forever_stmt = std::make_unique<Statement>();
+    forever_stmt->kind = StatementKind::kForever;
+    Statement event_stmt;
+    event_stmt.kind = StatementKind::kEventControl;
+    event_stmt.event_edge = EventEdgeKind::kAny;
+    event_stmt.event_body.reserve(block.statements.size());
     for (const auto& stmt : block.statements) {
-      event_stmt->event_body.push_back(CloneStatement(stmt));
+      event_stmt.event_body.push_back(CloneStatement(stmt));
     }
-    return event_stmt;
+    forever_stmt->forever_body.push_back(std::move(event_stmt));
+    return forever_stmt;
   };
-  for (const auto* block : edge_blocks) {
-    auto wrapper = make_edge_wrapper(*block);
+  // Combinational processes start first: they wait before anybody changes
+  // anything.
+  for (const auto* block : comb_blocks) {
+    auto wrapper = make_comb_wrapper(*block);
     procs.push_back(SchedulerVmProcDef{static_cast<uint32_t>(next_pid), nullptr,
                                        wrapper.get()});
     proc_parent.push_back(-1);
     always_wrappers.push_back(std::move(wrapper));
     ++next_pid;
   }
-  for (const auto* block : comb_blocks) {
-    auto wrapper = make_comb_wrapper(*block);
+  for (const auto* block : initial_blocks) {
+    procs.push_back(SchedulerVmProcDef{static_cast<uint32_t>(next_pid),
+                                       &block->statements, nullptr});
+    proc_parent.push_back(-1);
+    ++next_pid;
+  }
+  for (const auto* block : edge_blocks) {
+    auto wrapper = make_edge_wrapper(*block);
     procs.push_back(SchedulerVmProcDef{static_cast<uint32_t>(next_pid), nullptr,
                                        wrapper.get()});
     proc_parent.push_back(-1);
@@ -12825,6 +12853,30 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
         unsupported.insert(tables.service_assign_stmts[i]);
       }
     }
+    for (size_t i = 0; i < out->service_entries.size() &&
+                       i < tables.service_calls.size();
+         ++i) {
+      if ((out->service_entries[i].flags & kSchedulerVmServiceFlagFallback) !=
+              0u &&
+          tables.service_calls[i].stmt) {
+        unsupported.insert(tables.service_calls[i].stmt);
+      }
+    }
+    for (size_t i = 0; i < out->force_entries.size() &&
+                       i < tables.force_stmts.size();
+         ++i) {
+      if ((out->force_entries[i].flags & kSchedulerVmForceFlagFallback) != 0u) {
+        unsupported.insert(tables.force_stmts[i]);
+      }
+    }
+    for (size_t i = 0; i < out->release_entries.size() &&
+                       i < tables.release_stmts.size();
+         ++i) {
+      if ((out->release_entries[i].flags & kSchedulerVmForceFlagFallback) !=
+          0u) {
+        unsupported.insert(tables.release_stmts[i]);
+      }
+    }
     const std::unordered_map<std::string, int64_t> no_params;
     auto delay_is_const = [&](const Expr& expr) {
       FourStateValue v;
@@ -12880,9 +12932,56 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       }
       return false;
     };
+    // A process outside of the VM counts its steps in another way. One that
+    // disables a block of another process has to live in the same world as it.
+    std::function<bool(const Statement&)> across = [&](const Statement& stmt) {
+      if (stmt.kind == StatementKind::kDisable) {
+        return global_block_targets.count(stmt.disable_target) > 0u;
+      }
+      bool found = false;
+      for (const auto* body :
+           {&stmt.for_body, &stmt.while_body, &stmt.repeat_body, &stmt.delay_body,
+            &stmt.event_body, &stmt.wait_body, &stmt.forever_body,
+            &stmt.fork_branches, &stmt.then_branch, &stmt.else_branch,
+            &stmt.block, &stmt.default_branch}) {
+        for (const auto& inner : *body) {
+          found = found || across(inner);
+        }
+      }
+      for (const auto& item : stmt.case_items) {
+        for (const auto& inner : item.body) {
+          found = found || across(inner);
+        }
+      }
+      return found;
+    };
+    bool some_across = false;
     for (const auto& proc : procs) {
-      const bool needs = proc.body ? list_needs(*proc.body)
-                                   : (proc.single && stmt_needs(*proc.single));
+      if (proc.body) {
+        for (const auto& stmt : *proc.body) {
+          some_across = some_across || across(stmt);
+        }
+      } else if (proc.single) {
+        some_across = some_across || across(*proc.single);
+      }
+    }
+    bool some_outside = false;
+    std::vector<bool> outside;
+    for (const auto& proc : procs) {
+      bool needs = proc.body ? list_needs(*proc.body)
+                             : (proc.single && stmt_needs(*proc.single));
+      if (proc.pid < out->proc_offsets.size() &&
+          out->proc_offsets[proc.pid] < out->bytecode.size() &&
+          DecodeSchedulerVmOp(out->bytecode[out->proc_offsets[proc.pid]]) ==
+              SchedulerVmOp::kCallGroup) {
+        needs = true;
+      }
+      outside.push_back(needs);
+      some_outside = some_outside || needs;
+    }
+    for (size_t i = 0; i < procs.size(); ++i) {
+      const auto& proc = procs[i];
+      const bool needs = outside[i] || (some_outside && some_across);
       if (!needs || proc.pid >= out->proc_offsets.size()) {
         continue;
       }
@@ -12922,7 +13021,36 @@ bool BuildSchedulerVmLayoutFromModuleWithDiag(
                                               diag, extra_signal_names);
 }
 
+namespace {
+
+/// Every place that gives up says which one it is: the number in
+/// "sched_error=..." is found again in the text that --emit-msl writes.
+std::string NumberErrors(std::string text) {
+  const std::string mark = "sched_error[gid] = 1u;";
+  std::string out;
+  out.reserve(text.size());
+  size_t from = 0;
+  size_t number = 100;
+  for (size_t at; (at = text.find(mark, from)) != std::string::npos;) {
+    out.append(text, from, at - from);
+    out += "sched_error[gid] = " + std::to_string(++number) + "u;";
+    from = at + mark.size();
+  }
+  out.append(text, from, std::string::npos);
+  return out;
+}
+
+std::string EmitMSLText(const Module& module, const MslEmitOptions& options);
+
+}  // namespace
+
 std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
+  return NumberErrors(EmitMSLText(module, options));
+}
+
+namespace {
+
+std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
   const bool needs_scheduler = ModuleNeedsScheduler(module);
   const bool four_state = options.four_state;
   ConditionalStringBuf out_buf;
@@ -13078,13 +13206,15 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     out << "}\n";
     out << "inline uint gpga_pow_s32(int base, int exp) {\n";
     out << "  if (exp < 0) {\n";
-    out << "    return 0u;\n";
+    out << "    return base == 1 || (base == -1 && (exp & 1) == 0)\n";
+    out << "        ? 1u : (base == -1 ? ~0u : 0u);\n";
     out << "  }\n";
     out << "  return gpga_pow_u32(uint(base), uint(exp));\n";
     out << "}\n";
     out << "inline ulong gpga_pow_s64(long base, long exp) {\n";
     out << "  if (exp < 0) {\n";
-    out << "    return 0ul;\n";
+    out << "    return base == 1l || (base == -1l && (exp & 1l) == 0l)\n";
+    out << "        ? 1ul : (base == -1l ? ~0ul : 0ul);\n";
     out << "  }\n";
     out << "  return gpga_pow_u64(ulong(base), ulong(exp));\n";
     out << "}\n\n";
@@ -19712,12 +19842,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         std::unordered_set<const Statement*> loop_heads;
 
         int next_pid = 0;
-        for (const auto* block : initial_blocks) {
-          procs.push_back(ProcDef{next_pid, &block->statements, nullptr});
-          proc_parent.push_back(-1);
-          proc_join_tag.push_back(-1);
-          ++next_pid;
-        }
         always_wrappers.reserve(edge_blocks.size() + comb_blocks.size());
         auto make_edge_wrapper = [&](const AlwaysBlock& block) {
           auto forever_stmt = std::make_unique<Statement>();
@@ -19749,16 +19873,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           loop_heads.insert(event_stmt.get());
           return event_stmt;
         };
-        for (const auto* block : edge_blocks) {
-          auto wrapper = make_edge_wrapper(*block);
+        // Combinational processes start first: they wait before anybody changes
+        // anything.
+        for (const auto* block : comb_blocks) {
+          auto wrapper = make_comb_wrapper(*block);
           procs.push_back(ProcDef{next_pid, nullptr, wrapper.get()});
           proc_parent.push_back(-1);
           proc_join_tag.push_back(-1);
           always_wrappers.push_back(std::move(wrapper));
           ++next_pid;
         }
-        for (const auto* block : comb_blocks) {
-          auto wrapper = make_comb_wrapper(*block);
+        for (const auto* block : initial_blocks) {
+          procs.push_back(ProcDef{next_pid, &block->statements, nullptr});
+          proc_parent.push_back(-1);
+          proc_join_tag.push_back(-1);
+          ++next_pid;
+        }
+        for (const auto* block : edge_blocks) {
+          auto wrapper = make_edge_wrapper(*block);
           procs.push_back(ProcDef{next_pid, nullptr, wrapper.get()});
           proc_parent.push_back(-1);
           proc_join_tag.push_back(-1);
@@ -24332,19 +24464,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                           std::to_string(id) + "ul", "0ul"});
               continue;
             }
-            if (spec == 's' && arg->kind == ExprKind::kIdentifier) {
-              uint32_t id = 0;
-              if (!string_id_for(arg->ident, &id)) {
-                return false;
-              }
-              int width = SignalWidth(module, arg->ident);
-              if (width <= 0) {
-                width = 1;
-              }
-              args->push_back(ServiceArg{"GPGA_SERVICE_ARG_IDENT", width,
-                                          std::to_string(id) + "ul", "0ul"});
-              continue;
-            }
             if (arg->kind == ExprKind::kCall && arg->ident == "$time") {
               args->push_back(
                   ServiceArg{"GPGA_SERVICE_ARG_VALUE", 64, "__gpga_time",
@@ -25182,6 +25301,30 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
       };
 
+      // The host empties the ring between dispatches. A step that may not find
+      // room for all it has to say waits for that, before it does anything.
+      auto emit_service_room = [&](size_t records) {
+        if (!system_task_info.has_system_tasks) {
+          return;
+        }
+        const size_t needed = records + system_task_info.monitor_stmts.size() +
+                              system_task_info.strobe_stmts.size();
+        out << "                  uint __gpga_svc_waiting = "
+               "sched_service_count[gid] - "
+               "sched_service_count[sched.count + gid];\n";
+        out << "                  if (__gpga_svc_waiting != 0u && "
+               "__gpga_svc_waiting + "
+            << needed << "u > sched.service_capacity) {\n";
+        out << "                    sched_wait_kind[idx] = "
+               "GPGA_SCHED_WAIT_SERVICE;\n";
+        out << "                    sched_wait_id[idx] = 0xFFFFFFFEu;\n";
+        out << "                    sched_wait_time[idx] = 0ul;\n";
+        out << "                    sched_state[idx] = "
+               "GPGA_SCHED_PROC_BLOCKED;\n";
+        out << "                    steps = 0u;\n";
+        out << "                    break;\n";
+        out << "                  }\n";
+      };
       StepSplitter splitter;
       std::function<bool(const Statement&)> inline_needs_scheduler;
       inline_needs_scheduler = [&](const Statement& stmt) -> bool {
@@ -25194,6 +25337,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
         if (stmt.kind == StatementKind::kEventTrigger) {
           return false;
+        }
+        if (stmt.kind == StatementKind::kWhile || SaysTooMuch(stmt)) {
+          return true;
         }
         switch (stmt.kind) {
           case StatementKind::kDelay:
@@ -25474,7 +25620,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             emit_inline_assign(stmt.assign, indent, locals_override, cache);
             return;
           }
-          if (inline_needs_scheduler(stmt)) {
+          if (stmt.kind != StatementKind::kWhile &&
+              inline_needs_scheduler(stmt)) {
             out << pad << "sched_error[gid] = 1u;\n";
             out << pad << "sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
             return;
@@ -25734,22 +25881,34 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             return;
           }
           if (stmt.kind == StatementKind::kWhile) {
+            // Everything the condition needs is worked out in every round.
+            ExprCache round_cache;
+            out << pad << "uint __gpga_rounds = " << kLoopRoundsPerStep << "u;\n";
+            out << pad << "while (true) {\n";
             FsExpr cond =
                 stmt.while_condition
                     ? emit_expr4_cached_relaxed(
                           *stmt.while_condition,
-                          ExprWidth(*stmt.while_condition, module), indent,
-                          cache)
+                          ExprWidth(*stmt.while_condition, module), indent + 2,
+                          &round_cache)
                                      : FsExpr{literal_for_width(0, 1),
                                               literal_for_width(0, 1),
                                               drive_full(1), 1};
-            cond = hoist_full_for_use(cond, indent);
-            out << pad << "while (" << cond_bool(cond) << ") {\n";
+            cond = hoist_full_for_use(cond, indent + 2);
+            out << pad << "  if (!(" << cond_bool(cond) << ")) { break; }\n";
+            out << pad << "  if (__gpga_rounds-- == 0u) { __gpga_goto = "
+                << resume_pc << "u; break; }\n";
             for (const auto& inner : stmt.while_body) {
-              self(inner, indent + 2, locals_override, resume_pc, cache, self);
+              self(inner, indent + 2, locals_override, resume_pc, &round_cache,
+                   self);
               out << pad << "  if (sched_state[idx] != GPGA_SCHED_PROC_READY) { break; }\n";
             }
             out << pad << "}\n";
+            if (cache) {
+              for (const auto& name : round_cache.blocked) {
+                cache->blocked.insert(name);
+              }
+            }
             return;
           }
           if (stmt.kind == StatementKind::kRepeat) {
@@ -25941,8 +26100,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           std::unordered_map<const Statement*,
                              std::pair<const Statement*, const Statement*>>
               block_spans;
+          // Runs in one step and only comes back when it has turned many rounds.
+          auto is_tight_loop = [&](const Statement& stmt) -> bool {
+            if (!stmt.while_condition || CountServiceCalls(stmt) > 0u) {
+              return false;
+            }
+            for (const auto& inner : stmt.while_body) {
+              if (inline_needs_scheduler(inner)) {
+                return false;
+              }
+            }
+            return true;
+          };
           std::function<void(const Statement&)> append_stmt;
           append_stmt = [&](const Statement& stmt) -> void {
+            if (stmt.kind == StatementKind::kWhile && is_tight_loop(stmt)) {
+              stmts.push_back(&stmt);
+              return;
+            }
             if (stmt.kind != StatementKind::kRepeat && inline_needs_scheduler(stmt) &&
                 splitter.Split(stmt, append_stmt, &stmts)) {
               return;
@@ -26224,6 +26399,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               next_pc = next_override_it->second;
             }
             out << "                case " << pc << ": {\n";
+            if (const size_t records = CountServiceCalls(stmt)) {
+              emit_service_room(records);
+            }
             if (splitter.IsJump(stmt) || splitter.IsExit(stmt)) {
               const int goto_pc =
                   splitter.IsJump(stmt) ? splitter.Target(stmt) : next_pc;
@@ -27257,6 +27435,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               out << "                }\n";
               continue;
             }
+            if (stmt.kind == StatementKind::kWhile) {
+              out << "                  uint __gpga_goto = " << next_pc << "u;\n";
+            }
             int inline_resume_pc = next_pc;
             if (stmt.kind == StatementKind::kWhile ||
                 stmt.kind == StatementKind::kFor ||
@@ -27267,7 +27448,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             emit_inline_stmt(stmt, 18, sched_locals, inline_resume_pc,
                              &inline_cache, emit_inline_stmt);
             out << "                  if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
-            out << "                    sched_pc[idx] = " << next_pc << "u;\n";
+            out << "                    sched_pc[idx] = "
+                << (stmt.kind == StatementKind::kWhile
+                        ? std::string("__gpga_goto")
+                        : std::to_string(next_pc) + "u")
+                << ";\n";
             out << "                    sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
             out << "                  }\n";
             out << "                  break;\n";
@@ -28822,7 +29007,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           }
           out << "              if (__gpga_idx_any_xz) {\n";
           out << "                __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
-          out << "                __gpga_xzs[__gpga_sp - 1u] = 1ul;\n";
+          out << "                __gpga_xzs[__gpga_sp - 1u] = 0ul;\n";
           out << "                __gpga_widths[__gpga_sp - 1u] = 64u;\n";
           out << "                __gpga_is_real[__gpga_sp - 1u] = true;\n";
           out << "                break;\n";
@@ -28915,7 +29100,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "                __gpga_wide_vals[__gpga_sp - 1u] =\n";
             out << "                    gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
             out << "                __gpga_wide_xzs[__gpga_sp - 1u] =\n";
-            out << "                    gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
+            out << "                    gpga_sched_vm_wide_mask_value(\n";
+            out << "                        gpga_wide_not_" << vm_expr_wide_bits
+                << "(gpga_wide_zero_" << vm_expr_wide_bits
+                << "()), __gpga_width);\n";
             out << "                __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
             out << "                __gpga_xzs[__gpga_sp - 1u] = 0ul;\n";
             out << "                __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
@@ -28924,7 +29112,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "              }\n";
           }
           out << "              __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
-          out << "              __gpga_xzs[__gpga_sp - 1u] = 0ul;\n";
+          out << "              __gpga_xzs[__gpga_sp - 1u] = __gpga_width >= 64u\n";
+          out << "                  ? ~0ul : ((1ul << __gpga_width) - 1ul);\n";
           out << "              __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
           out << "              __gpga_is_real[__gpga_sp - 1u] = false;\n";
           out << "              break;\n";
@@ -30799,7 +30988,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "        ulong __gpga_idx = __gpga_idx_val & __gpga_idx_mask;\n";
           out << "        if (__gpga_idx >= (ulong)__gpga_sig.array_size) {\n";
           out << "          __gpga_vals[__gpga_sp - 1u] = 0ul;\n";
-          out << "          __gpga_xzs[__gpga_sp - 1u] = 0ul;\n";
+          out << "          __gpga_xzs[__gpga_sp - 1u] = __gpga_mask;\n";
           out << "          __gpga_widths[__gpga_sp - 1u] = __gpga_width;\n";
           out << "          __gpga_is_real[__gpga_sp - 1u] = false;\n";
           out << "          break;\n";
@@ -31975,6 +32164,33 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "  } else if (__gpga_sig.array_size != 1u) {\n";
           out << "    return false;\n";
           out << "  }\n";
+          out << "  if ((__gpga_entry.flags & GPGA_SCHED_VM_ASSIGN_FLAG_WIDE_CONST) != 0u) {\n";
+          out << "    if ((__gpga_entry.flags & (GPGA_SCHED_VM_ASSIGN_FLAG_IS_ARRAY |\n";
+          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_BIT_SELECT |\n";
+          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_RANGE |\n";
+          out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_INDEXED_RANGE)) != 0u ||\n";
+          out << "        __gpga_storage_width <= 64u ||\n";
+          out << "        __gpga_entry.base_width != __gpga_storage_width) {\n";
+          out << "      return false;\n";
+          out << "    }\n";
+          out << "    uint __gpga_imm = __gpga_entry.rhs_expr;\n";
+          out << "    #pragma clang loop unroll(disable)\n";
+          out << "    for (uint __gpga_w = 0u; __gpga_w < __gpga_storage_words; ++__gpga_w) {\n";
+          out << "      uint __gpga_off = __gpga_imm + (__gpga_w * 2u);\n";
+          out << "      ulong __gpga_word =\n";
+          out << "          (ulong)(sched_vm_expr_imm[__gpga_off]) |\n";
+          out << "          ((ulong)(sched_vm_expr_imm[__gpga_off + 1u]) << 32u);\n";
+          out << "      ((device ulong*)(__gpga_state + __gpga_val_addr))[__gpga_w] = __gpga_word;\n";
+          out << "      ((device ulong*)(__gpga_state + __gpga_xz_addr))[__gpga_w] = 0ul;\n";
+          if (nba_marks) {
+            out << "      if (__gpga_mark) {\n"
+                   "        ((device ulong*)(nbb_state + __gpga_val_addr))[__gpga_w] = ~0ul;\n"
+                   "        ((device ulong*)(nbb_state + __gpga_xz_addr))[__gpga_w] = ~0ul;\n"
+                   "      }\n";
+          }
+          out << "    }\n";
+          out << "    return true;\n";
+          out << "  }\n";
           out << "  if (__gpga_is_real) {\n";
           out << "    if ((__gpga_entry.flags & (GPGA_SCHED_VM_ASSIGN_FLAG_IS_BIT_SELECT |\n";
           out << "                                GPGA_SCHED_VM_ASSIGN_FLAG_IS_RANGE |\n";
@@ -32371,7 +32587,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               << MslName(module.name) << "_sched_vm_exec_assign_nb(";
           emit_sched_param_decls(2);
           out << ",\n  uint pid,\n  uint idx,\n  uint assign_id) {\n";
-          if (packed_nb_signals.empty()) {
+          if (packed_nb_signals.empty() && nb_array_packed_names.empty()) {
             out << "  sched_error[gid] = 1u;\n";
             out << "  sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
             out << "  return;\n";
@@ -37096,12 +37312,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       std::unordered_set<const Statement*> loop_heads;
 
       int next_pid = 0;
-      for (const auto* block : initial_blocks) {
-        procs.push_back(ProcDef{next_pid, &block->statements, nullptr});
-        proc_parent.push_back(-1);
-        proc_join_tag.push_back(-1);
-        ++next_pid;
-      }
       always_wrappers.reserve(edge_blocks.size() + comb_blocks.size());
       auto make_edge_wrapper = [&](const AlwaysBlock& block) {
         auto forever_stmt = std::make_unique<Statement>();
@@ -37133,16 +37343,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         loop_heads.insert(event_stmt.get());
         return event_stmt;
       };
-      for (const auto* block : edge_blocks) {
-        auto wrapper = make_edge_wrapper(*block);
+      // Combinational processes start first: they wait before anybody changes
+      // anything.
+      for (const auto* block : comb_blocks) {
+        auto wrapper = make_comb_wrapper(*block);
         procs.push_back(ProcDef{next_pid, nullptr, wrapper.get()});
         proc_parent.push_back(-1);
         proc_join_tag.push_back(-1);
         always_wrappers.push_back(std::move(wrapper));
         ++next_pid;
       }
-      for (const auto* block : comb_blocks) {
-        auto wrapper = make_comb_wrapper(*block);
+      for (const auto* block : initial_blocks) {
+        procs.push_back(ProcDef{next_pid, &block->statements, nullptr});
+        proc_parent.push_back(-1);
+        proc_join_tag.push_back(-1);
+        ++next_pid;
+      }
+      for (const auto* block : edge_blocks) {
+        auto wrapper = make_edge_wrapper(*block);
         procs.push_back(ProcDef{next_pid, nullptr, wrapper.get()});
         proc_parent.push_back(-1);
         proc_join_tag.push_back(-1);
@@ -41510,19 +41728,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                           std::to_string(id) + "ul"});
               continue;
             }
-            if (spec == 's' && arg->kind == ExprKind::kIdentifier) {
-              uint32_t id = 0;
-              if (!string_id_for(arg->ident, &id)) {
-                return false;
-              }
-              int width = SignalWidth(module, arg->ident);
-              if (width <= 0) {
-                width = 1;
-              }
-              args->push_back(ServiceArg{"GPGA_SERVICE_ARG_IDENT", width,
-                                          std::to_string(id) + "ul"});
-              continue;
-            }
             if (arg->kind == ExprKind::kCall && arg->ident == "$time") {
               args->push_back(ServiceArg{"GPGA_SERVICE_ARG_VALUE", 64,
                                          "__gpga_time"});
@@ -42308,6 +42513,30 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           }
         };
 
+        // The host empties the ring between dispatches. A step that may not find
+        // room for all it has to say waits for that, before it does anything.
+        auto emit_service_room = [&](size_t records) {
+          if (!system_task_info.has_system_tasks) {
+            return;
+          }
+          const size_t needed = records + system_task_info.monitor_stmts.size() +
+                                system_task_info.strobe_stmts.size();
+          out << "                  uint __gpga_svc_waiting = "
+                 "sched_service_count[gid] - "
+                 "sched_service_count[sched.count + gid];\n";
+          out << "                  if (__gpga_svc_waiting != 0u && "
+                 "__gpga_svc_waiting + "
+              << needed << "u > sched.service_capacity) {\n";
+          out << "                    sched_wait_kind[idx] = "
+                 "GPGA_SCHED_WAIT_SERVICE;\n";
+          out << "                    sched_wait_id[idx] = 0xFFFFFFFEu;\n";
+          out << "                    sched_wait_time[idx] = 0ul;\n";
+          out << "                    sched_state[idx] = "
+                 "GPGA_SCHED_PROC_BLOCKED;\n";
+          out << "                    steps = 0u;\n";
+          out << "                    break;\n";
+          out << "                  }\n";
+        };
         StepSplitter splitter;
         std::function<bool(const Statement&)> inline_needs_scheduler;
         inline_needs_scheduler = [&](const Statement& stmt) -> bool {
@@ -42321,6 +42550,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           if (stmt.kind == StatementKind::kEventTrigger) {
             return false;
           }
+        if (stmt.kind == StatementKind::kWhile || SaysTooMuch(stmt)) {
+          return true;
+        }
         switch (stmt.kind) {
           case StatementKind::kDelay:
           case StatementKind::kEventControl:
@@ -42588,7 +42820,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           emit_inline_assign(stmt.assign, indent, locals_override);
           return;
         }
-        if (inline_needs_scheduler(stmt)) {
+        if (stmt.kind != StatementKind::kWhile &&
+            inline_needs_scheduler(stmt)) {
           out << pad << "sched_error[gid] = 1u;\n";
           out << pad << "sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
           return;
@@ -42750,7 +42983,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                                  ? EmitCondExpr(*stmt.while_condition, module,
                                                 locals_override, sched_regs)
                                  : "false";
+          out << pad << "uint __gpga_rounds = " << kLoopRoundsPerStep << "u;\n";
           out << pad << "while (" << cond << ") {\n";
+          out << pad << "  if (__gpga_rounds-- == 0u) { __gpga_goto = "
+              << resume_pc << "u; break; }\n";
           for (const auto& inner : stmt.while_body) {
             out << pad << "  if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
             self(inner, indent + 4, locals_override, resume_pc, self);
@@ -42920,8 +43156,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         std::unordered_map<const Statement*,
                            std::pair<const Statement*, const Statement*>>
             block_spans;
+        // Runs in one step and only comes back when it has turned many rounds.
+        auto is_tight_loop = [&](const Statement& stmt) -> bool {
+          if (!stmt.while_condition || CountServiceCalls(stmt) > 0u) {
+            return false;
+          }
+          for (const auto& inner : stmt.while_body) {
+            if (inline_needs_scheduler(inner)) {
+              return false;
+            }
+          }
+          return true;
+        };
         std::function<void(const Statement&)> append_stmt;
         append_stmt = [&](const Statement& stmt) -> void {
+          if (stmt.kind == StatementKind::kWhile && is_tight_loop(stmt)) {
+            stmts.push_back(&stmt);
+            return;
+          }
           if (stmt.kind != StatementKind::kRepeat && inline_needs_scheduler(stmt) &&
               splitter.Split(stmt, append_stmt, &stmts)) {
             return;
@@ -43202,6 +43454,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             next_pc = next_override_it->second;
           }
           out << "                case " << pc << ": {\n";
+            if (const size_t records = CountServiceCalls(stmt)) {
+              emit_service_room(records);
+            }
           if (splitter.IsJump(stmt) || splitter.IsExit(stmt)) {
             const int goto_pc =
                 splitter.IsJump(stmt) ? splitter.Target(stmt) : next_pc;
@@ -44183,7 +44438,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "                }\n";
             continue;
           }
-          int inline_resume_pc = next_pc;
+          if (stmt.kind == StatementKind::kWhile) {
+              out << "                  uint __gpga_goto = " << next_pc << "u;\n";
+            }
+            int inline_resume_pc = next_pc;
           if (stmt.kind == StatementKind::kWhile ||
               stmt.kind == StatementKind::kFor ||
               stmt.kind == StatementKind::kRepeat) {
@@ -44192,7 +44450,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           emit_inline_stmt(stmt, 18, sched_locals, inline_resume_pc,
                            emit_inline_stmt);
           out << "                  if (sched_state[idx] == GPGA_SCHED_PROC_READY) {\n";
-          out << "                    sched_pc[idx] = " << next_pc << "u;\n";
+          out << "                    sched_pc[idx] = "
+                << (stmt.kind == StatementKind::kWhile
+                        ? std::string("__gpga_goto")
+                        : std::to_string(next_pc) + "u")
+                << ";\n";
           out << "                    sched_state[idx] = GPGA_SCHED_PROC_READY;\n";
           out << "                  }\n";
           out << "                  break;\n";
@@ -48769,7 +49031,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           << MslName(module.name) << "_sched_vm_exec_assign_nb(";
       emit_sched_param_decls(2);
       out << ",\n  uint pid,\n  uint idx,\n  uint assign_id) {\n";
-      if (packed_nb_signals.empty()) {
+      if (packed_nb_signals.empty() && nb_array_packed_names.empty()) {
         out << "  sched_error[gid] = 1u;\n";
         out << "  sched_state[idx] = GPGA_SCHED_PROC_DONE;\n";
         out << "  return;\n";
@@ -50986,5 +51248,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
   }
   return out_buf.str();
 }
+
+}  // namespace
 
 }  // namespace gpga

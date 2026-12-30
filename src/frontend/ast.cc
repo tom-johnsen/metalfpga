@@ -251,11 +251,21 @@ bool EvalConstExpr4State(const Expr& expr,
       *out_value = ResizeValue(out, width);
       return true;
     }
-    case ExprKind::kString:
-      if (error) {
-        *error = "string literal not allowed in constant expression";
+    case ExprKind::kString: {
+      if (expr.string_value.size() > 8u) {
+        if (error) {
+          *error = "text of more than 8 characters in a constant expression";
+        }
+        return false;
       }
-      return false;
+      uint64_t bits = 0;
+      for (const char c : expr.string_value) {
+        bits = (bits << 8u) | static_cast<unsigned char>(c);
+      }
+      *out_value = MakeKnown(
+          bits, std::max(8, static_cast<int>(expr.string_value.size() * 8u)));
+      return true;
+    }
     case ExprKind::kIdentifier: {
       auto it = params.find(expr.ident);
       if (it == params.end()) {
@@ -434,6 +444,15 @@ bool EvalConstExpr4State(const Expr& expr,
       }
     }
     case ExprKind::kBinary: {
+      if (expr.lhs->kind == ExprKind::kString &&
+          expr.rhs->kind == ExprKind::kString &&
+          (expr.op == 'E' || expr.op == 'N' || expr.op == 'C' ||
+           expr.op == 'W')) {
+        const bool same = expr.lhs->string_value == expr.rhs->string_value;
+        *out_value =
+            MakeKnown(same == (expr.op == 'E' || expr.op == 'C') ? 1 : 0, 1);
+        return true;
+      }
       FourStateValue lhs;
       FourStateValue rhs;
       if (!EvalConstExpr4State(*expr.lhs, params, &lhs, error) ||
@@ -559,7 +578,15 @@ bool EvalConstExpr4State(const Expr& expr,
             if (signed_cmp) {
               int64_t signed_exp = SignedValue(exp, width);
               if (signed_exp < 0) {
-                *out_value = MakeKnown(0, width);
+                const int64_t signed_base = SignedValue(base, width);
+                if (signed_base == 0) {
+                  *out_value = AllX(width);
+                } else if (signed_base == 1 ||
+                           (signed_base == -1 && (signed_exp & 1) == 0)) {
+                  *out_value = MakeKnown(1, width);
+                } else {
+                  *out_value = MakeKnown(signed_base == -1 ? mask : 0, width);
+                }
                 return true;
               }
               exp = static_cast<uint64_t>(signed_exp);

@@ -501,8 +501,13 @@ inline FourState32 fs_spow32(FourState32 a, FourState32 b, uint width) {
   if ((a.xz | b.xz) != 0u) return fs_allx32(width);
   uint mask = fs_mask32(width);
   int exp = fs_sign32(b.val & mask, width);
-  if (exp < 0) return fs_make32(0u, 0u, width);
   uint base = a.val & mask;
+  if (exp < 0) {  // 0 ** -1 is x, and only 1 and -1 leave anything
+    if (base == 0u) return fs_allx32(width);
+    if (base == 1u || (base == mask && (exp & 1) == 0))
+      return fs_make32(1u, 0u, width);
+    return fs_make32(base == mask ? mask : 0u, 0u, width);
+  }
   uint result = 1u;
   uint exp_u = uint(exp);
   while (exp_u != 0u) {
@@ -526,8 +531,13 @@ inline FourState64 fs_spow64(FourState64 a, FourState64 b, uint width) {
   if ((a.xz | b.xz) != 0ul) return fs_allx64(width);
   ulong mask = fs_mask64(width);
   long exp = fs_sign64(b.val & mask, width);
-  if (exp < 0) return fs_make64(0ul, 0ul, width);
   ulong base = a.val & mask;
+  if (exp < 0) {
+    if (base == 0ul) return fs_allx64(width);
+    if (base == 1ul || (base == mask && (exp & 1l) == 0l))
+      return fs_make64(1ul, 0ul, width);
+    return fs_make64(base == mask ? mask : 0ul, 0ul, width);
+  }
   ulong result = 1ul;
   ulong exp_u = ulong(exp);
   while (exp_u != 0ul) {

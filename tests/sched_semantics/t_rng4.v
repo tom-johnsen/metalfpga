@@ -1,0 +1,1 @@
+module t_rng4; reg [7:0] m [4:7]; reg [7:0] n [7:4]; integer i; initial begin for (i = 4; i < 8; i = i + 1) begin m[i] = i; n[i] = i * 16; end $display("r a %h %h %h", m[4], m[7], n[5]); $display("r b %h", m[6] + n[4]); m[5][3:0] = 4'hf; $display("r c %h", m[5]); end endmodule

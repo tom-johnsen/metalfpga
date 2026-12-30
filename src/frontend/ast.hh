@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -191,6 +192,12 @@ struct Parameter {
   std::unique_ptr<Expr> value; ///< Parameter value expression.
   bool is_local = false; ///< True for localparam.
   bool is_real = false; ///< True for real parameter.
+  /// The declared type: no value of another width or sign fits in.
+  bool is_signed = false; ///< Declared signed (or integer).
+  bool has_sign = false; ///< Declared signed, whatever its width.
+  int width = 0; ///< Declared width; 0: that of the value.
+  std::shared_ptr<Expr> msb_expr; ///< MSB expression of a declared range.
+  std::shared_ptr<Expr> lsb_expr; ///< LSB expression of a declared range.
 };
 
 struct Statement;
@@ -211,6 +218,8 @@ struct LocalVar {
   int width = 1; ///< Width in bits.
   bool is_signed = false; ///< Signedness flag.
   bool is_real = false; ///< True for real-typed locals.
+  std::shared_ptr<Expr> msb_expr; ///< MSB expression for parametric width.
+  std::shared_ptr<Expr> lsb_expr; ///< LSB expression for parametric width.
 };
 
 /// Function declaration and body.
@@ -225,6 +234,8 @@ struct Function {
   std::vector<LocalVar> locals; ///< Local variables.
   std::vector<Statement> body; ///< Statement body.
   std::unique_ptr<Expr> body_expr; ///< Expression body for simple functions.
+  bool is_automatic = false; ///< Every call has variables of its own.
+  std::vector<std::string> block_nets; ///< Variables of blocks inside.
 };
 
 /// Continuous assignment.
@@ -233,6 +244,11 @@ struct Assign {
   int lhs_msb = 0; ///< Constant MSB for LHS range.
   int lhs_lsb = 0; ///< Constant LSB for LHS range.
   bool lhs_has_range = false; ///< True if LHS has an explicit range.
+  /// The range as written; elaboration works the numbers above out from it
+  /// with the parameters of the instance.
+  std::shared_ptr<Expr> lhs_msb_expr;
+  std::shared_ptr<Expr> lhs_lsb_expr;
+  std::vector<std::shared_ptr<Expr>> lhs_elements; ///< Indexes into an array.
   std::unique_ptr<Expr> rhs; ///< Right-hand expression.
   Strength strength0 = Strength::kStrong; ///< Drive strength for 0.
   Strength strength1 = Strength::kStrong; ///< Drive strength for 1.
@@ -462,6 +478,8 @@ struct Task {
   std::string name; ///< Task name.
   std::vector<TaskArg> args; ///< Task arguments.
   std::vector<Statement> body; ///< Task body statements.
+  bool is_automatic = false; ///< Every call has variables of its own.
+  std::vector<std::string> nets; ///< Its variables; arguments are nets too.
 };
 
 /// Event declaration.
@@ -573,7 +591,16 @@ struct Module {
   std::vector<SpecifyPath> specify_paths; ///< Specify paths.
   std::unordered_map<std::string, PathPulseSpec> path_pulses; ///< Path pulse specs.
   std::unordered_set<std::string> generate_labels; ///< Generate block labels.
+  /// Variables of tasks and named blocks: "block.name" to the name of the net.
+  std::unordered_map<std::string, std::string> local_paths;
   UnconnectedDrive unconnected_drive = UnconnectedDrive::kNone; ///< Unconnected drive mode.
+  bool is_instantiated = false; ///< Only instances with their own parameters exist.
+  /// Parses the source of the module once more, with other parameters: they
+  /// decide about generate blocks, and widths are worked out while parsing.
+  std::function<bool(
+      const std::unordered_map<std::string, std::shared_ptr<Expr>>& parameters,
+      Module* out)>
+      parse_again;
 };
 
 /// Parsed program with module list.

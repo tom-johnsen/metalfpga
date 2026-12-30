@@ -24,9 +24,12 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 #include "codegen/host_codegen.hh"
 #include "codegen/msl_codegen.hh"
 #include "core/elaboration.hh"
+#include "core/lowering.hh"
 #include "core/scheduler_vm.hh"
 #include "frontend/verilog_parser.hh"
 #include "gpga_sched.h"
@@ -40,18 +43,53 @@ namespace {
 
 volatile sig_atomic_t g_halt_request = 0;
 
-void HandleHaltSignal(int signal) { g_halt_request = signal; }
+/// The first Ctrl-C lets the simulation come to a stop by itself. If it does not
+/// within three seconds, because a dispatch does not come back, or at the second
+/// one, the program ends.
+void HandleHaltSignal(int signal) {
+  static volatile sig_atomic_t asked = 0;
+  if (signal == SIGALRM || asked != 0) {
+    const char text[] = "metalfpga: stopped, the GPU did not answer.\n";
+    if (signal == SIGALRM) {
+      (void)!write(STDERR_FILENO, text, sizeof(text) - 1u);
+    }
+    _exit(130);
+  }
+  asked = 1;
+  g_halt_request = signal;
+  alarm(3);
+}
+
+/// A whole number from `least` to `most`, or a message and exit code 2.
+uint64_t OptionNumber(const std::string& option, const char* text,
+                      uint64_t least, uint64_t most) {
+  uint64_t value = 0;
+  bool good = *text != 0;
+  for (const char* c = text; good && *c != 0; ++c) {
+    good = *c >= '0' && *c <= '9' &&
+           value <= (most - static_cast<uint64_t>(*c - '0')) / 10u;
+    value = value * 10u + static_cast<uint64_t>(*c - '0');
+  }
+  if (!good || value < least) {
+    std::cerr << option << " cannot be '" << text
+              << "'. Give a whole number from " << least << " to " << most
+              << ".\n";
+    std::exit(2);
+  }
+  return value;
+}
 
 void InstallHaltSignalHandlers() {
   std::signal(SIGINT, HandleHaltSignal);
   std::signal(SIGTERM, HandleHaltSignal);
+  std::signal(SIGALRM, HandleHaltSignal);
 }
 
 const std::string& MetalFpgaVersion();
 std::string CurrentTimestamp();
 
-void PrintUsage(const char* argv0) {
-  std::cerr << "Usage: " << argv0
+void PrintUsage(const char* argv0, std::ostream& out = std::cerr) {
+  out << "Usage: " << argv0
             << " <input.v> [<more.v> ...] [--emit-msl <path>] [--emit-host <path>]"
             << " [--emit-flat <path>] [--dump-flat] [--top <module>]"
             << " [--4state] [--sched-vm] [--fallback-diag] [--auto] [--strict-1364]"
@@ -65,7 +103,7 @@ void PrintUsage(const char* argv0) {
             << " [--seed N] [--out-dir path]"
             << " [--run-verbose]"
             << " [--source-bindings]"
-            << " [--vcd-dir <path>] [--vcd-steps N]"
+            << " [--vcd-dir <path>] [--vcd-steps N] [--recursion-depth N]"
             << " [+ARG[=VALUE] ...]\n";
 }
 
@@ -1899,9 +1937,76 @@ struct FileHandleEntry {
   std::string path;
 };
 
+/// Open files. "$fopen(name, mode)" gives a file: bit 31 and a number, of which
+/// the first three are the standard streams. "$fopen(name)" gives a channel: one
+/// of 30 bits, which can be added up to write to several at once; bit 0 is the
+/// terminal.
 struct FileTable {
-  uint32_t next_handle = 1u;
-  std::unordered_map<uint32_t, FileHandleEntry> handles;
+  static constexpr uint32_t kFile = 0x80000000u;
+  uint32_t next_handle = kFile + 3u;
+  std::unordered_map<uint32_t, FileHandleEntry> handles = {
+      {kFile, {stdin, ""}},
+      {kFile + 1u, {stdout, ""}},
+      {kFile + 2u, {stderr, ""}},
+      {1u, {stdout, ""}}};
+
+  uint32_t Open(const std::string& path, const std::string* mode) {
+    uint32_t handle = 0u;
+    if (mode) {
+      handle = next_handle;
+    } else {
+      for (uint32_t bit = 1u; bit < 31u && handle == 0u; ++bit) {
+        handle = handles.count(1u << bit) == 0u ? 1u << bit : 0u;
+      }
+    }
+    std::FILE* file =
+        handle != 0u ? std::fopen(path.c_str(), mode ? mode->c_str() : "w")
+                     : nullptr;
+    if (!file) {
+      return 0u;
+    }
+    next_handle += mode ? 1u : 0u;
+    handles[handle] = FileHandleEntry{file, path};
+    return handle;
+  }
+
+  /// Every handle that `number` stands for.
+  std::vector<uint32_t> Handles(uint32_t number) const {
+    std::vector<uint32_t> found;
+    if ((number & kFile) != 0u) {
+      if (handles.count(number) > 0u) {
+        found.push_back(number);
+      }
+      return found;
+    }
+    for (uint32_t bit = 0u; bit < 31u; ++bit) {
+      const uint32_t channel = number & (1u << bit);
+      if (channel != 0u && handles.count(channel) > 0u) {
+        found.push_back(channel);
+      }
+    }
+    return found;
+  }
+
+  void Write(uint32_t number, const std::string& text) {
+    for (const uint32_t handle : Handles(number)) {
+      if (handles[handle].file == stdout) {
+        std::cout << text;
+      } else {
+        std::fwrite(text.data(), 1, text.size(), handles[handle].file);
+      }
+    }
+  }
+
+  void Close(uint32_t number) {
+    for (const uint32_t handle : Handles(number)) {
+      std::FILE* file = handles[handle].file;
+      if (file != stdin && file != stdout && file != stderr) {
+        std::fclose(file);
+        handles.erase(handle);
+      }
+    }
+  }
 };
 
 const gpga::SignalInfo* FindSignalInfo(const gpga::ModuleInfo& module,
@@ -2791,7 +2896,10 @@ uint64_t PackStringBits(const std::string& value, size_t max_bytes) {
   return bits;
 }
 
-std::string UnpackStringBits(uint64_t bits, size_t max_bytes) {
+/// The text in a value. It ends at a zero byte unless `for_zero` says what to
+/// print for those (Verilog prints a space).
+std::string UnpackStringBits(uint64_t bits, size_t max_bytes,
+                             char for_zero = '\0') {
   std::string out;
   out.reserve(max_bytes);
   size_t start = 0;
@@ -2805,10 +2913,10 @@ std::string UnpackStringBits(uint64_t bits, size_t max_bytes) {
   for (size_t i = start; i < max_bytes; ++i) {
     size_t pos = max_bytes - 1u - i;
     char c = static_cast<char>((bits >> (8u * pos)) & 0xFFu);
-    if (c == '\0') {
+    if (c == '\0' && for_zero == '\0') {
       break;
     }
-    out.push_back(c);
+    out.push_back(c == '\0' ? for_zero : c);
   }
   return out;
 }
@@ -2840,7 +2948,7 @@ std::vector<uint64_t> PackStringWords(const std::string& value,
 }
 
 std::string UnpackStringWords(const std::vector<uint64_t>& words,
-                              size_t max_bytes) {
+                              size_t max_bytes, char for_zero = '\0') {
   if (words.empty() || max_bytes == 0u) {
     return {};
   }
@@ -2865,10 +2973,10 @@ std::string UnpackStringWords(const std::vector<uint64_t>& words,
   std::string out;
   out.reserve(byte_count - start);
   for (size_t i = start; i < byte_count; ++i) {
-    if (bytes[i] == 0u) {
+    if (bytes[i] == 0u && for_zero == '\0') {
       break;
     }
-    out.push_back(static_cast<char>(bytes[i]));
+    out.push_back(bytes[i] == 0u ? for_zero : static_cast<char>(bytes[i]));
   }
   return out;
 }
@@ -2927,29 +3035,119 @@ std::vector<FormatSpec> ParseFormatSpecs(const std::string& format) {
   return specs;
 }
 
-bool ReadTokenFromFile(std::FILE* file, std::string* token, bool* saw_eof) {
-  if (saw_eof) {
-    *saw_eof = false;
-  }
-  if (!file || !token) {
-    return false;
-  }
-  token->clear();
-  int c = 0;
-  do {
-    c = std::fgetc(file);
-    if (c == EOF) {
-      if (saw_eof) {
-        *saw_eof = true;
-      }
-      return false;
+/// $fscanf and $sscanf. `next` gives the next character or EOF, `back` puts the
+/// last one back; `store` gets what was read for a conversion. The result is
+/// the number of stored values, or EOF if the input ended before the first.
+int ScanFormatted(const std::string& format, const std::function<int()>& next,
+                  const std::function<void(int)>& back,
+                  const std::function<bool(char, const std::string&)>& store) {
+  int stored = 0;
+  bool converted = false;
+  auto skip_space = [&]() {
+    int c = next();
+    while (c != EOF && std::isspace(c)) {
+      c = next();
     }
-  } while (std::isspace(static_cast<unsigned char>(c)));
-  while (c != EOF && !std::isspace(static_cast<unsigned char>(c))) {
-    token->push_back(static_cast<char>(c));
-    c = std::fgetc(file);
+    if (c != EOF) {
+      back(c);
+    }
+    return c;
+  };
+  for (size_t i = 0; i < format.size(); ++i) {
+    const unsigned char f = static_cast<unsigned char>(format[i]);
+    if (std::isspace(f)) {
+      skip_space();
+      continue;
+    }
+    if (f != '%' || (i + 1u < format.size() && format[i + 1u] == '%')) {
+      if (f == '%') {
+        ++i;
+        skip_space();
+      }
+      const int c = next();
+      if (c == EOF) {
+        return converted ? stored : EOF;
+      }
+      if (c != f) {
+        back(c);
+        return stored;
+      }
+      continue;
+    }
+    ++i;
+    bool suppress = false;
+    if (i < format.size() && format[i] == '*') {
+      suppress = true;
+      ++i;
+    }
+    size_t width = 0;
+    while (i < format.size() &&
+           std::isdigit(static_cast<unsigned char>(format[i]))) {
+      width = width * 10u + static_cast<size_t>(format[i] - '0');
+      ++i;
+    }
+    if (i >= format.size()) {
+      return stored;
+    }
+    const char spec = static_cast<char>(
+        std::tolower(static_cast<unsigned char>(format[i])));
+    if (width == 0u) {
+      width = spec == 'c' ? 1u : std::numeric_limits<size_t>::max();
+    }
+    if (spec != 'c' && skip_space() == EOF) {
+      return converted ? stored : EOF;
+    }
+    auto belongs = [&](int c, const std::string& so_far) {
+      switch (spec) {
+        case 'c':
+          return true;
+        case 's':
+          return std::isspace(c) == 0;
+        case 'd':
+          return std::isdigit(c) != 0 || c == '_' ||
+                 (so_far.empty() && (c == '-' || c == '+' || c == 'x' ||
+                                     c == 'X' || c == 'z' || c == 'Z'));
+        case 'h':
+        case 'x':
+          return std::isxdigit(c) != 0 || std::strchr("_xXzZ?", c) != nullptr;
+        case 'o':
+          return (c >= '0' && c <= '7') ||
+                 std::strchr("_xXzZ?", c) != nullptr;
+        case 'b':
+          return std::strchr("01_xXzZ?", c) != nullptr;
+        case 'e':
+        case 'f':
+        case 'g':
+        case 't':
+          return std::isdigit(c) != 0 || std::strchr("+-.eE_", c) != nullptr;
+        default:
+          return std::isspace(c) == 0;
+      }
+    };
+    std::string token;
+    int c = next();
+    while (c != EOF && c != 0 && token.size() < width && belongs(c, token)) {
+      token.push_back(static_cast<char>(c));
+      if (token.size() == width) {
+        break;
+      }
+      c = next();
+    }
+    if (c != EOF && token.size() < width) {
+      back(c);
+    }
+    if (token.empty()) {
+      return converted || c != EOF ? stored : EOF;
+    }
+    converted = true;
+    if (!suppress) {
+      if (!store(spec, token)) {
+        return stored;
+      }
+      ++stored;
+    }
   }
-  return !token->empty();
+  return stored;
 }
 
 bool ReadTokenFromString(const std::string& input, size_t* pos,
@@ -3866,11 +4064,16 @@ std::string FormatWithSpec(const std::string& fmt,
       } else if (arg.kind == gpga::ServiceArgKind::kWide &&
                  !arg.wide_value.empty()) {
         size_t max_bytes = (arg.width + 7u) / 8u;
-        text = UnpackStringWords(arg.wide_value, max_bytes);
+        text = UnpackStringWords(arg.wide_value, max_bytes, ' ');
       } else {
         size_t max_bytes = (arg.width + 7u) / 8u;
         max_bytes = std::min(max_bytes, sizeof(uint64_t));
-        text = UnpackStringBits(arg.value, max_bytes);
+        text = UnpackStringBits(arg.value, max_bytes, ' ');
+      }
+      const bool is_value = arg.kind != gpga::ServiceArgKind::kString &&
+                            arg.kind != gpga::ServiceArgKind::kIdent;
+      if (is_value && !sized) {
+        width = static_cast<int>((arg.width + 7u) / 8u);  // "%0s" leaves it out
       }
     } else if (spec == 'v') {
       const auto& arg = args[arg_index];
@@ -5259,6 +5462,8 @@ std::string FormatMemWord(uint64_t val, uint64_t xz, uint32_t width,
 bool ApplyWritemem(const std::string& filename, bool is_hex,
                    const gpga::SignalInfo& signal, bool four_state,
                    std::unordered_map<std::string, gpga::MetalBuffer>* buffers,
+                   const PackedStateLayout* packed_layout,
+                   gpga::MetalBuffer* packed_state_buf,
                    uint64_t start, uint64_t end, std::string* error) {
   if (!buffers) {
     return false;
@@ -5275,20 +5480,42 @@ bool ApplyWritemem(const std::string& filename, bool is_hex,
   if (it_val == buffers->end()) {
     it_val = buffers->find(base);
   }
-  if (it_val == buffers->end()) {
+  gpga::MetalBuffer* val_buf = nullptr;
+  gpga::MetalBuffer* xz_buf = nullptr;
+  const PackedSignalOffsets* packed = nullptr;
+  if (it_val != buffers->end()) {
+    val_buf = &it_val->second;
+    auto it_xz = buffers->find(base + "_xz");
+    if (four_state && it_xz != buffers->end()) {
+      xz_buf = &it_xz->second;
+    }
+  } else if (packed_layout && packed_state_buf &&
+             packed_state_buf->contents()) {
+    packed = packed_layout->Find(signal.name);
+  }
+  if (!val_buf && (!packed || !packed->has_val)) {
     if (error) {
       *error = "writemem target buffer not found: " + signal.name;
     }
     return false;
   }
-  gpga::MetalBuffer* val_buf = &it_val->second;
-  gpga::MetalBuffer* xz_buf = nullptr;
-  if (four_state) {
-    auto it_xz = buffers->find(base + "_xz");
-    if (it_xz != buffers->end()) {
-      xz_buf = &it_xz->second;
+  auto read_val = [&](uint64_t addr, size_t word, uint64_t* value) {
+    return packed ? ReadPackedSignalWordFromBuffer(signal, 0u, addr,
+                                                   *packed_state_buf,
+                                                   packed->val_offset, word,
+                                                   value)
+                  : ReadSignalWordFromBuffer(signal, 0u, addr, *val_buf, word,
+                                             value);
+  };
+  auto read_xz = [&](uint64_t addr, size_t word, uint64_t* value) {
+    if (packed) {
+      return four_state && packed->has_xz &&
+             ReadPackedSignalWordFromBuffer(signal, 0u, addr, *packed_state_buf,
+                                            packed->xz_offset, word, value);
     }
-  }
+    return xz_buf && ReadSignalWordFromBuffer(signal, 0u, addr, *xz_buf, word,
+                                              value);
+  };
   uint32_t width = signal.is_real ? 64u : signal.width;
   if (width == 0u) {
     width = 1u;
@@ -5308,12 +5535,10 @@ bool ApplyWritemem(const std::string& filename, bool is_hex,
     if (width <= 64u) {
       uint64_t val = 0;
       uint64_t xz = 0;
-      if (!ReadSignalWordFromBuffer(signal, 0u, addr, *val_buf, 0u, &val)) {
+      if (!read_val(addr, 0u, &val)) {
         break;
       }
-      if (four_state && xz_buf) {
-        ReadSignalWordFromBuffer(signal, 0u, addr, *xz_buf, 0u, &xz);
-      }
+      read_xz(addr, 0u, &xz);
       out << FormatMemWord(val, xz, width, is_hex, four_state) << "\n";
     } else {
       const size_t word_count = SignalWordCount(signal);
@@ -5321,15 +5546,11 @@ bool ApplyWritemem(const std::string& filename, bool is_hex,
       std::vector<uint64_t> xz_words(word_count, 0ull);
       bool ok = true;
       for (size_t word = 0; word < word_count; ++word) {
-        if (!ReadSignalWordFromBuffer(signal, 0u, addr, *val_buf, word,
-                                      &val_words[word])) {
+        if (!read_val(addr, word, &val_words[word])) {
           ok = false;
           break;
         }
-        if (four_state && xz_buf) {
-          ReadSignalWordFromBuffer(signal, 0u, addr, *xz_buf, word,
-                                   &xz_words[word]);
-        }
+        read_xz(addr, word, &xz_words[word]);
       }
       if (!ok) {
         break;
@@ -5819,8 +6040,7 @@ bool HandleServiceRecords(
           break;
         }
         uint32_t fd = static_cast<uint32_t>(rec.args.front().value);
-        auto file_it = files->handles.find(fd);
-        if (file_it == files->handles.end() || !file_it->second.file) {
+        if (files->Handles(fd).empty()) {
           break;
         }
         std::vector<gpga::ServiceArgView> fmt_args;
@@ -5840,33 +6060,30 @@ bool HandleServiceRecords(
         std::string line =
             FormatDisplayLine(fmt, fmt_args, start_index, strings,
                                          four_state, &module, buffers, gid);
-        std::fwrite(line.data(), 1, line.size(), file_it->second.file);
         if (rec.kind == gpga::ServiceKind::kFdisplay) {
-          std::fputc('\n', file_it->second.file);
+          line += '\n';
         }
-        std::fflush(file_it->second.file);
+        files->Write(fd, line);
+        for (const uint32_t handle : files->Handles(fd)) {
+          std::fflush(files->handles[handle].file);
+        }
         break;
       }
       case gpga::ServiceKind::kFopen: {
         std::string path;
-        std::string mode = "r";
+        std::string mode;
         if (!rec.args.empty()) {
           path = resolve_string_or_ident(rec.args[0]);
         }
         if (rec.args.size() > 1) {
-          std::string arg_mode = resolve_string_or_ident(rec.args[1]);
-          if (!arg_mode.empty()) {
-            mode = arg_mode;
+          mode = resolve_string_or_ident(rec.args[1]);
+          if (mode.empty()) {
+            mode = "r";
           }
         }
         uint64_t handle = 0;
         if (!path.empty()) {
-          std::FILE* file = std::fopen(path.c_str(), mode.c_str());
-          if (file) {
-            uint32_t id = files->next_handle++;
-            files->handles[id] = FileHandleEntry{file, path};
-            handle = id;
-          }
+          handle = files->Open(path, rec.args.size() > 1 ? &mode : nullptr);
         }
         resume_if_waiting(rec, record_index, handle);
         break;
@@ -5877,13 +6094,7 @@ bool HandleServiceRecords(
           break;
         }
         uint32_t fd = static_cast<uint32_t>(rec.args.front().value);
-        auto file_it = files->handles.find(fd);
-        if (file_it != files->handles.end()) {
-          if (file_it->second.file) {
-            std::fclose(file_it->second.file);
-          }
-          files->handles.erase(file_it);
-        }
+        files->Close(fd);
         resume_if_waiting(rec, record_index, 0);
         break;
       }
@@ -5896,9 +6107,8 @@ bool HandleServiceRecords(
           break;
         }
         uint32_t fd = static_cast<uint32_t>(rec.args.front().value);
-        auto file_it = files->handles.find(fd);
-        if (file_it != files->handles.end() && file_it->second.file) {
-          std::fflush(file_it->second.file);
+        for (const uint32_t handle : files->Handles(fd)) {
+          std::fflush(files->handles[handle].file);
         }
         break;
       }
@@ -6205,135 +6415,76 @@ bool HandleServiceRecords(
         resume_if_waiting(rec, record_index, value);
         break;
       }
-      case gpga::ServiceKind::kFscanf: {
-        if (rec.args.size() < 2 ||
-            rec.args[0].kind != gpga::ServiceArgKind::kValue) {
-          resume_if_waiting(rec, record_index, 0);
-          break;
-        }
-        uint32_t fd = static_cast<uint32_t>(rec.args[0].value);
-        auto file_it = files->handles.find(fd);
-        if (file_it == files->handles.end() || !file_it->second.file) {
-          resume_if_waiting(rec, record_index, 0);
-          break;
-        }
-        std::string fmt = (rec.format_id != 0xFFFFFFFFu)
-                              ? ResolveString(strings, rec.format_id)
-                              : "";
-        std::vector<FormatSpec> specs = ParseFormatSpecs(fmt);
-        int assigned = 0;
-        bool eof_before = false;
-        size_t arg_index = 1;
-        for (size_t spec_index = 0; spec_index < specs.size(); ++spec_index) {
-          const FormatSpec& spec = specs[spec_index];
-          std::string token;
-          bool token_eof = false;
-          if (!ReadTokenFromFile(file_it->second.file, &token, &token_eof)) {
-            eof_before = token_eof && (assigned == 0);
-            break;
-          }
-          if (spec.suppress) {
-            std::vector<uint64_t> ignored_words;
-            std::string ignored_str;
-            if (!ParseTokenWords(token, spec.spec, 64u, &ignored_words,
-                                 &ignored_str)) {
-              break;
-            }
-            continue;
-          }
-          while (arg_index < rec.args.size() &&
-                 rec.args[arg_index].kind != gpga::ServiceArgKind::kIdent) {
-            ++arg_index;
-          }
-          if (arg_index >= rec.args.size()) {
-            break;
-          }
-          uint32_t target_width = rec.args[arg_index].width;
-          if (target_width == 0u) {
-            target_width = 64u;
-          }
-          std::vector<uint64_t> words;
-          std::string str_value;
-          if (!ParseTokenWords(token, spec.spec, target_width, &words,
-                               &str_value)) {
-            break;
-          }
-          uint64_t value = words.empty() ? 0ull : words[0];
-          const std::vector<uint64_t>* wide_words =
-              (target_width > 64u) ? &words : nullptr;
-          write_output_arg(rec.args[arg_index], value, str_value, wide_words);
-          assigned++;
-          ++arg_index;
-        }
-        if (specs.empty()) {
-          resume_if_waiting(rec, record_index, 0);
-          break;
-        }
-        if (eof_before) {
-          resume_if_waiting(rec, record_index, 0xFFFFFFFFull);
-        } else {
-          resume_if_waiting(rec, record_index, static_cast<uint64_t>(assigned));
-        }
-        break;
-      }
+      case gpga::ServiceKind::kFscanf:
       case gpga::ServiceKind::kSscanf: {
-        if (rec.args.size() < 2) {
-          resume_if_waiting(rec, record_index, 0);
+        const bool from_file = rec.kind == gpga::ServiceKind::kFscanf;
+        std::FILE* file = nullptr;
+        std::string input;
+        if (from_file) {
+          if (!rec.args.empty() &&
+              rec.args[0].kind == gpga::ServiceArgKind::kValue) {
+            auto file_it = files->handles.find(
+                static_cast<uint32_t>(rec.args[0].value));
+            if (file_it != files->handles.end()) {
+              file = file_it->second.file;
+            }
+          }
+        } else if (!rec.args.empty()) {
+          input = resolve_string_or_ident(rec.args[0]);
+        }
+        if (rec.args.size() < 2 || (from_file && !file)) {
+          resume_if_waiting(rec, record_index, from_file ? 0xFFFFFFFFull : 0u);
           break;
         }
-        std::string input = resolve_string_or_ident(rec.args[0]);
-        std::string fmt = (rec.format_id != 0xFFFFFFFFu)
-                              ? ResolveString(strings, rec.format_id)
-                              : "";
-        std::vector<FormatSpec> specs = ParseFormatSpecs(fmt);
+        const std::string fmt = (rec.format_id != 0xFFFFFFFFu)
+                                    ? ResolveString(strings, rec.format_id)
+                                    : "";
         size_t pos = 0;
-        int assigned = 0;
         size_t arg_index = 1;
-        for (size_t spec_index = 0; spec_index < specs.size(); ++spec_index) {
-          const FormatSpec& spec = specs[spec_index];
-          std::string token;
-          if (!ReadTokenFromString(input, &pos, &token)) {
-            resume_if_waiting(rec, record_index, static_cast<uint64_t>(assigned));
-            break;
-          }
-          if (spec.suppress) {
-            std::vector<uint64_t> ignored_words;
-            std::string ignored_str;
-            if (!ParseTokenWords(token, spec.spec, 64u, &ignored_words,
-                                 &ignored_str)) {
-              resume_if_waiting(rec, record_index,
-                                static_cast<uint64_t>(assigned));
-              break;
-            }
-            continue;
-          }
-          while (arg_index < rec.args.size() &&
-                 rec.args[arg_index].kind != gpga::ServiceArgKind::kIdent) {
-            ++arg_index;
-          }
-          if (arg_index >= rec.args.size()) {
-            break;
-          }
-          uint32_t target_width = rec.args[arg_index].width;
-          if (target_width == 0u) {
-            target_width = 64u;
-          }
-          std::vector<uint64_t> words;
-          std::string str_value;
-          if (!ParseTokenWords(token, spec.spec, target_width, &words,
-                               &str_value)) {
-            resume_if_waiting(rec, record_index,
-                              static_cast<uint64_t>(assigned));
-            break;
-          }
-          uint64_t value = words.empty() ? 0ull : words[0];
-          const std::vector<uint64_t>* wide_words =
-              (target_width > 64u) ? &words : nullptr;
-          write_output_arg(rec.args[arg_index], value, str_value, wide_words);
-          assigned++;
-          ++arg_index;
-        }
-        resume_if_waiting(rec, record_index, static_cast<uint64_t>(assigned));
+        const int stored = ScanFormatted(
+            fmt,
+            [&]() -> int {
+              if (file) {
+                return std::fgetc(file);
+              }
+              return pos < input.size()
+                         ? static_cast<unsigned char>(input[pos++])
+                         : EOF;
+            },
+            [&](int c) {
+              if (file) {
+                std::ungetc(c, file);
+              } else {
+                --pos;
+              }
+            },
+            [&](char spec, const std::string& token) {
+              while (arg_index < rec.args.size() &&
+                     rec.args[arg_index].kind != gpga::ServiceArgKind::kIdent) {
+                ++arg_index;
+              }
+              if (arg_index >= rec.args.size()) {
+                return false;
+              }
+              uint32_t target_width = rec.args[arg_index].width;
+              if (target_width == 0u) {
+                target_width = 64u;
+              }
+              std::vector<uint64_t> words;
+              std::string str_value;
+              if (!ParseTokenWords(token, spec, target_width, &words,
+                                   &str_value)) {
+                return false;
+              }
+              write_output_arg(rec.args[arg_index],
+                               words.empty() ? 0ull : words[0], str_value,
+                               target_width > 64u ? &words : nullptr);
+              ++arg_index;
+              return true;
+            });
+        resume_if_waiting(rec, record_index,
+                          stored < 0 ? 0xFFFFFFFFull
+                                     : static_cast<uint64_t>(stored));
         break;
       }
       case gpga::ServiceKind::kDumpoff: {
@@ -6501,10 +6652,12 @@ bool HandleServiceRecords(
           return false;
         }
         bool is_hex = rec.kind == gpga::ServiceKind::kWritememh;
-        if (!ApplyWritemem(filename, is_hex, *it, four_state, buffers, start,
-                           end, error)) {
+        if (!ApplyWritemem(filename, is_hex, *it, four_state, buffers,
+                           packed_layout, packed_state_buf_mut, start, end,
+                           error)) {
           return false;
         }
+        resume_if_waiting(rec, record_index, 0u);
         std::cout << label << " \"" << filename << "\" (pid=" << rec.pid << ")";
         for (const auto& arg : rec.args) {
           std::cout << " ";
@@ -8313,7 +8466,8 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
           if (error) {
             *error = "simulation aborted by a scheduler error (sched_error=" +
                      std::to_string(sched_error_code) +
-                     "); rerun with --run-verbose for details";
+                     "); that number stands at one place of the text that "
+                     "--emit-msl writes";
             if (sched_error_code == 2u) {
               *error = "a loop of gates without delay never settles";
             }
@@ -9558,6 +9712,7 @@ int main(int argc, char** argv) {
   std::string crlibm_compare_out_dir;
   std::string vcd_dir;
   uint32_t vcd_steps = 0u;
+  gpga::LowerOptions lower_options;
   std::vector<std::string> plusargs;
 
   for (int i = 1; i < argc; ++i) {
@@ -9606,6 +9761,9 @@ int main(int argc, char** argv) {
       strict_1364 = true;
     } else if (arg == "--verbose" || arg == "-v") {
       verbose_warnings = true;
+    } else if (arg == "--help" || arg == "-h") {
+      PrintUsage(argv[0], std::cout);
+      return 0;
     } else if (arg == "--version") {
       PrintVersion();
       return 0;
@@ -9630,7 +9788,7 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 2;
       }
-      metal_throughput_rounds = std::stoull(argv[++i]);
+      metal_throughput_rounds = OptionNumber(arg, argv[++i], 1u, UINT64_MAX);
     } else if (arg == "--mode") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
@@ -9642,7 +9800,7 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 2;
       }
-      crlibm_compare_seed = std::stoull(argv[++i]);
+      crlibm_compare_seed = OptionNumber(arg, argv[++i], 0u, UINT64_MAX);
     } else if (arg == "--out-dir") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
@@ -9658,46 +9816,47 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 2;
       }
-      run_count = static_cast<uint32_t>(std::stoul(argv[++i]));
+      run_count = static_cast<uint32_t>(OptionNumber(arg, argv[++i], 1u, UINT32_MAX));
       run_count_set = true;
-      if (run_count == 0u) {
-        run_count = 1u;
-      }
     } else if (arg == "--service-capacity") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
         return 2;
       }
-      run_service_capacity = static_cast<uint32_t>(std::stoul(argv[++i]));
-      if (run_service_capacity == 0u) {
-        run_service_capacity = 1u;
-      }
+      run_service_capacity = static_cast<uint32_t>(OptionNumber(arg, argv[++i], 1u, UINT32_MAX));
     } else if (arg == "--max-steps") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
         return 2;
       }
-      run_max_steps = static_cast<uint32_t>(std::stoul(argv[++i]));
+      run_max_steps = static_cast<uint32_t>(OptionNumber(arg, argv[++i], 1u, UINT32_MAX));
     } else if (arg == "--max-proc-steps") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
         return 2;
       }
-      run_max_proc_steps = static_cast<uint32_t>(std::stoul(argv[++i]));
+      run_max_proc_steps = static_cast<uint32_t>(OptionNumber(arg, argv[++i], 0u, UINT32_MAX));
     } else if (arg == "--dispatch-timeout-ms") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
         return 2;
       }
       run_dispatch_timeout_ms =
-          static_cast<uint32_t>(std::stoul(argv[++i]));
+          static_cast<uint32_t>(OptionNumber(arg, argv[++i], 0u, UINT32_MAX));
     } else if (arg == "--dispatch-chunk") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
         return 2;
       }
       crlibm_compare_dispatch_chunk =
-          static_cast<size_t>(std::stoull(argv[++i]));
+          static_cast<size_t>(OptionNumber(arg, argv[++i], 1u, UINT32_MAX));
+    } else if (arg == "--recursion-depth") {
+      if (i + 1 >= argc) {
+        PrintUsage(argv[0]);
+        return 2;
+      }
+      lower_options.recursion_depth =
+          static_cast<int>(OptionNumber(arg, argv[++i], 1u, INT32_MAX));
     } else if (arg == "--vcd-dir") {
       if (i + 1 >= argc) {
         PrintUsage(argv[0]);
@@ -9709,7 +9868,7 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 2;
       }
-      vcd_steps = static_cast<uint32_t>(std::stoul(argv[++i]));
+      vcd_steps = static_cast<uint32_t>(OptionNumber(arg, argv[++i], 0u, UINT32_MAX));
     } else if (!arg.empty() && arg[0] == '+') {
       plusargs.push_back(arg.substr(1));
     } else if (!arg.empty() && arg[0] == '-') {
@@ -9911,6 +10070,11 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (!gpga::SpecializeModules(&program, &diagnostics)) {
+    diagnostics.RenderTo(std::cerr);
+    return 1;
+  }
+
   if (!sdf_path.empty()) {
     std::vector<SdfTimingCheck> sdf_checks;
     if (!LoadSdfTimingChecks(sdf_path, &sdf_checks, &diagnostics)) {
@@ -9922,6 +10086,11 @@ int main(int argc, char** argv) {
       diagnostics.RenderTo(std::cerr);
       return 1;
     }
+  }
+
+  if (!gpga::LowerProgram(&program, lower_options, &diagnostics)) {
+    diagnostics.RenderTo(std::cerr);
+    return 1;
   }
 
   gpga::ElaboratedDesign design;
@@ -9951,7 +10120,7 @@ int main(int argc, char** argv) {
       if (!is_active(module.name)) {
         continue;
       }
-      if (instantiated.count(module.name) == 0) {
+      if (instantiated.count(module.name) == 0 && !module.is_instantiated) {
         roots.push_back(&module);
       }
     }

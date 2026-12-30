@@ -1,0 +1,1 @@
+module t_rng2; reg [7:4] c; reg [11:8] d; integer i; initial begin c = 4'h9; $display("r a %b %b", c[7], c[4]); $display("r b %b", c[6:5]); c[5] = 1; $display("r c %b", c); d = 4'b0110; for (i = 8; i < 12; i = i + 1) $display("r d %b", d[i]); i = 10; d[i] = 0; $display("r e %b", d); end endmodule

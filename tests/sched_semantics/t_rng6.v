@@ -1,0 +1,1 @@
+module t_rng6; parameter W = 8; reg [0:W-1] a; reg [79:16] w; initial begin a = 8'h12; $display("r a %b", a[W-1]); w = 64'h123456789abcdef0; $display("r b %h %h", w[31:16], w[79:72]); w[19:16] = 4'hf; $display("r c %h", w); end endmodule

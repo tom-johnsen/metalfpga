@@ -1,3 +1,4 @@
+#include "runtime/embedded_headers.hh"
 #include "runtime/metal_runtime.hh"
 
 #include <algorithm>
@@ -1162,6 +1163,25 @@ std::string FormatDefaultArgs(const std::vector<ServiceArgView>& args,
   return oss.str();
 }
 
+/// The header `name` that this program was built with. METALFPGA_INCLUDE names a
+/// folder to look in first.
+std::string HeaderText(const std::string& name) {
+  if (const char* dir = std::getenv("METALFPGA_INCLUDE")) {
+    std::ifstream file(std::filesystem::path(dir) / name);
+    if (file) {
+      std::ostringstream text;
+      text << file.rdbuf();
+      return text.str();
+    }
+  }
+  for (const EmbeddedHeader* header = kEmbeddedHeaders; header->name; ++header) {
+    if (name == header->name) {
+      return header->text;
+    }
+  }
+  return {};
+}
+
 std::string ReadFileContents(const std::string& path, std::string* error) {
   std::ifstream file(path);
   if (!file) {
@@ -1180,32 +1200,10 @@ bool NeedsDynamicLibrary(const std::string& source,
   return source.find(include_name) != std::string::npos;
 }
 
-bool NeedsRebuild(const std::filesystem::path& output_path,
-                  const std::vector<std::filesystem::path>& inputs) {
-  std::error_code ec;
-  if (!std::filesystem::exists(output_path, ec)) {
-    return true;
-  }
-  auto output_time = std::filesystem::last_write_time(output_path, ec);
-  if (ec) {
-    return true;
-  }
-  for (const auto& input : inputs) {
-    if (input.empty()) {
-      continue;
-    }
-    auto input_time = std::filesystem::last_write_time(input, ec);
-    if (ec || input_time > output_time) {
-      return true;
-    }
-  }
-  return false;
-}
-
+/// The library `source_name`, compiled once for this source and this system and
+/// kept in the user's cache folder.
 bool EnsureDynamicLibrary(id<MTL4Compiler> compiler, const std::string& name,
-                          const std::string& source_path,
-                          const std::vector<std::string>& include_paths,
-                          const std::vector<std::string>& dependencies,
+                          const std::string& source_name,
                           id<MTLDynamicLibrary>* out, std::string* error) {
   if (!compiler || !out) {
     if (error) {
@@ -1216,35 +1214,42 @@ bool EnsureDynamicLibrary(id<MTL4Compiler> compiler, const std::string& name,
   if (*out) {
     return true;
   }
-  std::filesystem::path cache_dir =
-      std::filesystem::current_path() / "artifacts" / "metal_libs";
+  const std::string source = HeaderText(source_name);
+  if (source.empty()) {
+    if (error) {
+      *error = "dynamic library source missing: " + source_name;
+    }
+    return false;
+  }
+  const std::string expanded = ExpandIncludes(source, {}, error);
+  uint64_t key = 1469598103934665603ull;
+  auto mix = [&key](const std::string& text) {
+    for (unsigned char c : text) {
+      key = (key ^ c) * 1099511628211ull;
+    }
+  };
+  mix(expanded);
+  mix([[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String]);
+  std::filesystem::path cache_dir;
+  NSArray<NSString*>* folders = NSSearchPathForDirectoriesInDomains(
+      NSCachesDirectory, NSUserDomainMask, YES);
+  if ([folders count] > 0) {
+    cache_dir = std::filesystem::path([[folders objectAtIndex:0] UTF8String]) /
+                "metalfpga";
+  } else {
+    cache_dir = std::filesystem::temp_directory_path() / "metalfpga";
+  }
   std::error_code ec;
   std::filesystem::create_directories(cache_dir, ec);
-  std::filesystem::path cache_path = cache_dir / (name + ".metallib");
-
-  std::filesystem::path source_file = std::filesystem::path(source_path);
-  if (!source_file.is_absolute()) {
-    source_file = std::filesystem::current_path() / source_file;
-  }
-  std::vector<std::filesystem::path> inputs;
-  inputs.reserve(1 + dependencies.size());
-  inputs.push_back(source_file);
-  for (const auto& dep : dependencies) {
-    if (dep.empty()) {
-      continue;
-    }
-    std::filesystem::path dep_path = std::filesystem::path(dep);
-    if (!dep_path.is_absolute()) {
-      dep_path = std::filesystem::current_path() / dep_path;
-    }
-    inputs.push_back(dep_path);
-  }
-
-  bool rebuild = NeedsRebuild(cache_path, inputs);
-  if (!rebuild) {
-    NSString* ns_path =
-        [NSString stringWithUTF8String:cache_path.string().c_str()];
-    NSURL* url = [NSURL fileURLWithPath:ns_path];
+  char hex[32];
+  std::snprintf(hex, sizeof(hex), "-%016llx",
+                static_cast<unsigned long long>(key));
+  const std::filesystem::path cache_path =
+      cache_dir / (name + hex + ".metallib");
+  if (std::filesystem::exists(cache_path, ec)) {
+    NSURL* url = [NSURL
+        fileURLWithPath:[NSString
+                            stringWithUTF8String:cache_path.string().c_str()]];
     NSError* load_err = nil;
     id<MTLDynamicLibrary> cached =
         [compiler newDynamicLibraryWithURL:url error:&load_err];
@@ -1253,18 +1258,8 @@ bool EnsureDynamicLibrary(id<MTL4Compiler> compiler, const std::string& name,
       return true;
     }
   }
-
-  std::string source = ReadFileContents(source_file.string(), error);
-  if (source.empty()) {
-    if (error && error->empty()) {
-      *error = "dynamic library source missing: " + source_file.string();
-    }
-    return false;
-  }
-  std::string expanded = ExpandIncludes(source, include_paths, error);
-  if (expanded.empty()) {
-    expanded = source;
-  }
+  std::cerr << "Compiling the library for real numbers. This happens once and "
+               "takes about two minutes.\n";
   NSString* ns_source =
       [[NSString alloc] initWithBytes:expanded.data()
                                length:expanded.size()
@@ -1355,8 +1350,11 @@ std::string ExpandIncludes(const std::string& source,
           last_quote != std::string::npos && last_quote > first_quote) {
         std::string name =
             trimmed.substr(first_quote + 1, last_quote - first_quote - 1);
-        std::string contents;
+        std::string contents = HeaderText(name);
         for (const auto& dir : include_paths) {
+          if (!contents.empty()) {
+            break;
+          }
           std::string path = dir;
           if (!path.empty() && path.back() != '/') {
             path += '/';
@@ -2012,8 +2010,7 @@ bool MetalRuntime::CompileSource(const std::string& source,
       NeedsDynamicLibrary(source, "gpga_real_decl.h");
   if (needs_real_lib) {
     if (!EnsureDynamicLibrary(impl_->compiler, "gpga_real",
-                              "src/msl/gpga_real_lib.metal", include_paths,
-                              {"include/gpga_real.h"}, &impl_->real_lib,
+                              "gpga_real_lib.metal", &impl_->real_lib,
                               error)) {
       return false;
     }

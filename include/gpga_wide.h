@@ -380,7 +380,13 @@ inline GpgaWide##width gpga_wide_pow_u_##width(GpgaWide##width base, GpgaWide##w
 /** @param base Base value. @param exp Exponent value. @return base^exp (signed exponent, negative yields 0). */ \
 inline GpgaWide##width gpga_wide_pow_s_##width(GpgaWide##width base, GpgaWide##width exp) { \
   long exp_s = (long)gpga_wide_to_u64_##width(exp); \
-  if (exp_s < 0) return gpga_wide_zero_##width(); \
+  if (exp_s < 0) { /* only 1 and -1 leave anything */ \
+    GpgaWide##width one = gpga_wide_from_u64_##width(1ul); \
+    if (gpga_wide_eq_##width(base, one)) return one; \
+    GpgaWide##width all = gpga_wide_sub_##width(gpga_wide_zero_##width(), one); \
+    if (!gpga_wide_eq_##width(base, all)) return gpga_wide_zero_##width(); \
+    return (exp_s & 1l) != 0l ? all : one; \
+  } \
   return gpga_wide_pow_u_##width(base, exp); \
 } \
 /** @param value Source value. @param src_width Source bit width. @return Sign-extended wide value. */ \

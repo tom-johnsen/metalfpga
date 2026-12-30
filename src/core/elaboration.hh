@@ -20,6 +20,19 @@ struct ElaboratedDesign {
 };
 
 /**
+ * @brief Gives every instance with parameters of its own a module of its own.
+ *
+ * What a parameter decides while the source is parsed (generate blocks, widths,
+ * ranges) is right for the default only, so the source of the module is parsed
+ * again with the parameters of the instance.
+ *
+ * @param program Parsed program; modules are added to it.
+ * @param diagnostics Where errors go.
+ * @return False if a parameter is wrong or the source does not fit it.
+ */
+bool SpecializeModules(Program* program, Diagnostics* diagnostics);
+
+/**
  * @brief Elaborate a program using its default top-level module.
  *
  * @param program Input program AST.
