@@ -2442,6 +2442,17 @@ class Parser {
     return select;
   }
 
+  // The right side of an assignment to a concatenation, at the width of the
+  // whole target; elaboration resolves the cast.
+  std::unique_ptr<Expr> MakeTargetCast(std::unique_ptr<Expr> value, int width) {
+    auto cast = std::make_unique<Expr>();
+    cast->kind = ExprKind::kUnary;
+    cast->unary_op = 'K';
+    cast->number_width = width;
+    cast->operand = std::move(value);
+    return cast;
+  }
+
   std::unique_ptr<Expr> MakeRangeSelectExpr(std::unique_ptr<Expr> base,
                                             int msb, int lsb) {
     auto select = std::make_unique<Expr>();
@@ -9983,10 +9994,12 @@ class Parser {
           cursor = lsb;
           std::unique_ptr<Expr> rhs_slice;
           if (lv.width == 1) {
-            rhs_slice = MakeRangeSelectExpr(CloneExprSimple(*rhs), msb, lsb);
+            rhs_slice = MakeRangeSelectExpr(
+                MakeTargetCast(CloneExprSimple(*rhs), total_width), msb, lsb);
             rhs_slice->has_range = false;
           } else {
-            rhs_slice = MakeRangeSelectExpr(CloneExprSimple(*rhs), msb, lsb);
+            rhs_slice = MakeRangeSelectExpr(
+                MakeTargetCast(CloneExprSimple(*rhs), total_width), msb, lsb);
           }
           Assign part_assign;
           part_assign.lhs = lv.name;
@@ -11440,7 +11453,7 @@ class Parser {
         int lsb = cursor - lv.width;
         cursor = lsb;
         std::unique_ptr<Expr> rhs_slice = MakeRangeSelectExpr(
-            CloneExprSimple(*rhs), msb, lsb);
+            MakeTargetCast(CloneExprSimple(*rhs), total_width), msb, lsb);
         if (lv.width == 1) {
           rhs_slice->has_range = false;
         }
@@ -13065,32 +13078,11 @@ class Parser {
             sign_kind = 'x';
           } else if (msb == 'z' || msb == 'Z' || msb == '?') {
             sign_kind = 'z';
-          } else {
-            int digit = -1;
-            if (msb >= '0' && msb <= '9') {
-              digit = msb - '0';
-            } else if (msb >= 'a' && msb <= 'f') {
-              digit = 10 + (msb - 'a');
-            } else if (msb >= 'A' && msb <= 'F') {
-              digit = 10 + (msb - 'A');
-            }
-            if (digit >= 0) {
-              int sign_bit = (digit >> (bits_per_digit - 1)) & 1;
-              sign_kind = sign_bit ? '1' : '0';
-            }
           }
           if (sign_kind == 'x') {
             pad_char = 'x';
           } else if (sign_kind == 'z') {
             pad_char = 'z';
-          } else if (is_signed && sign_kind == '1') {
-            if (base_char == 'b') {
-              pad_char = '1';
-            } else if (base_char == 'o') {
-              pad_char = '7';
-            } else {
-              pad_char = 'f';
-            }
           }
         }
         const size_t needed_digits = static_cast<size_t>(

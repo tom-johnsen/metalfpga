@@ -1074,8 +1074,20 @@ Elaboration issues a warning. The loop itself is simulated: a net that is read
 before it is written in the pass (`CollectLateNets()`) keeps its value in a
 buffer, and the pass over the assigns repeats until those nets stand still. So
 gates with feedback hold their state (latches, Muller C-elements). A loop that
-never settles (`assign a = ~a;`) ends the run with an error. Delays on assigns
-and gates are not simulated.
+never settles (`assign a = ~a;`) ends the run with an error. Delays on assigns and gates are not simulated.
+
+**Widths and signs:**
+
+`ContextSizer`, the last step of elaboration, gives every operator the width and
+sign that its context asks for (IEEE 1364-2005, 5.4 and 5.5), by widening an
+operand where needed. So `s = a + b` keeps its carry when `s` is wider. The
+generators only have to work at the width of the widest operand.
+
+**Waiting inside branches and loops:**
+
+A process runs in steps, and time passes only between steps. Without the
+scheduler VM, `StepSplitter` splits a branch or loop that waits into a decision,
+the steps of its bodies, and jumps.
 
 #### 3. Always Block Translation
 

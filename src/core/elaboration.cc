@@ -537,6 +537,21 @@ std::unique_ptr<Expr> MakeIdentifierExpr(const std::string& name);
 std::unique_ptr<Expr> MakeRangeSelectExpr(std::unique_ptr<Expr> base, int msb,
                                           int lsb);
 std::unique_ptr<Expr> MakeUnaryExpr(char op, std::unique_ptr<Expr> operand);
+/// A value put into a variable of this width and sign; see ContextSizer.
+std::unique_ptr<Expr> MakeCastExpr(std::unique_ptr<Expr> value, int width,
+                                   bool is_signed) {
+  if (value->kind == ExprKind::kNumber && value->has_width &&
+      value->number_width == width && value->is_signed == is_signed) {
+    return value;
+  }
+  auto cast = std::make_unique<Expr>();
+  cast->kind = ExprKind::kUnary;
+  cast->unary_op = 'K';
+  cast->number_width = width;
+  cast->is_signed = is_signed;
+  cast->operand = std::move(value);
+  return cast;
+}
 std::unique_ptr<Expr> MakeBinaryExpr(char op, std::unique_ptr<Expr> lhs,
                                      std::unique_ptr<Expr> rhs);
 std::unique_ptr<Expr> MakeTernaryExpr(std::unique_ptr<Expr> condition,
@@ -1647,7 +1662,10 @@ bool AssignSymbolic(const SequentialAssign& assign, const Module& module,
     it->second.expr = std::move(updated);
     return true;
   }
-  it->second.expr = std::move(rhs);
+  it->second.expr = it->second.is_real
+                        ? std::move(rhs)
+                        : MakeCastExpr(std::move(rhs), it->second.width,
+                                       it->second.is_signed);
   return true;
 }
 
@@ -1872,7 +1890,9 @@ std::unique_ptr<Expr> InlineFunctionExpr(
     arg.width = func.args[i].width;
     arg.is_signed = func.args[i].is_signed;
     arg.is_real = func.args[i].is_real;
-    arg.expr = std::move(arg_exprs[i]);
+    arg.expr = arg.is_real ? std::move(arg_exprs[i])
+                           : MakeCastExpr(std::move(arg_exprs[i]), arg.width,
+                                          arg.is_signed);
     env.emplace(func.args[i].name, std::move(arg));
   }
   for (const auto& local : func.locals) {
@@ -2726,9 +2746,22 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
       arg_clones.push_back(std::move(cloned));
     }
     if (func->body_expr) {
-      return CloneExprWithParamsImpl(*func->body_expr, rename, params, module,
-                                     diagnostics, &arg_bindings,
-                                     inline_depth);
+      std::vector<std::unique_ptr<Expr>> casts;
+      for (size_t i = 0; i < func->args.size(); ++i) {
+        if (!func->args[i].is_real) {
+          casts.push_back(MakeCastExpr(gpga::CloneExpr(*arg_clones[i]),
+                                       func->args[i].width,
+                                       func->args[i].is_signed));
+          arg_bindings[func->args[i].name] = casts.back().get();
+        }
+      }
+      auto body = CloneExprWithParamsImpl(*func->body_expr, rename, params,
+                                          module, diagnostics, &arg_bindings,
+                                          inline_depth);
+      if (!body || func->is_real) {
+        return body;
+      }
+      return MakeCastExpr(std::move(body), func->width, func->is_signed);
     }
     std::vector<int64_t> arg_values;
     bool all_const = true;
@@ -2775,6 +2808,7 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
   out->has_base = expr.has_base;
   out->base_char = expr.base_char;
   out->is_signed = expr.is_signed;
+  out->is_real_literal = expr.is_real_literal;
   out->op = expr.op;
   out->unary_op = expr.unary_op;
 
@@ -3235,6 +3269,13 @@ bool CloneStatement(
         return false;
       }
       if (cond_value == 0) {
+        Statement exit;
+        exit.kind = StatementKind::kAssign;
+        exit.assign.lhs = rename(statement.for_init_lhs);
+        exit.assign.rhs = MakeNumberExprSignedWidth(current, 32);
+        exit.assign.nonblocking = false;
+        exit.assign.is_loop_exit = true;
+        out->block.push_back(std::move(exit));
         return true;
       }
       for (const auto& body_stmt : statement.for_body) {
@@ -3841,6 +3882,9 @@ int ExprWidth(const Expr& expr, const Module& module) {
       if (expr.unary_op == 'C') {
         return 32;
       }
+      if (expr.unary_op == 'K') {
+        return expr.number_width;
+      }
       return expr.operand ? ExprWidth(*expr.operand, module) : 32;
     case ExprKind::kBinary: {
       if (expr.op == 'E' || expr.op == 'N' || expr.op == 'C' ||
@@ -4015,8 +4059,12 @@ std::unique_ptr<Expr> SimplifyExpr(std::unique_ptr<Expr> expr,
     for (auto& element : expr->elements) {
       element = SimplifyExpr(std::move(element), module);
     }
+    // Braces around a single value shut the context out: "{a + b}" keeps its
+    // own width, and "{x}" is unsigned. They go only where that is so anyway.
     if (expr->repeat == 1 && expr->elements.size() == 1 &&
-        expr->elements[0]) {
+        expr->elements[0] &&
+        (expr->elements[0]->kind == ExprKind::kConcat ||
+         expr->elements[0]->kind == ExprKind::kSelect)) {
       return std::move(expr->elements[0]);
     }
     return expr;
@@ -7498,6 +7546,547 @@ bool InlineModule(const Program& program, const Module& module,
   return true;
 }
 
+/// Gives every operator the width and sign that its context asks for (IEEE
+/// 1364-2005, 5.4 and 5.5). The generators work an operator out at the width of
+/// its widest operand; where the target of an assignment, the other side of a
+/// comparison or an outer operator is wider, an operand is widened here, so
+/// that no carry is lost. Also resolves the casts ('K') of inlined functions
+/// and of concatenated targets; none are left afterwards.
+class ContextSizer {
+ public:
+  explicit ContextSizer(Module* module) : module_(module) {
+    for (const auto& net : module->nets) {
+      signals_[net.name] =
+          Signal{net.width, net.is_signed, net.is_real,
+                 net.array_size > 0 || !net.array_dims.empty()};
+    }
+    for (const auto& port : module->ports) {
+      Signal& signal = signals_[port.name];
+      signal.width = port.width;
+      signal.is_signed = port.is_signed;
+      signal.is_real = port.is_real;
+    }
+  }
+
+  void Run() {
+    for (auto& assign : module_->assigns) {
+      const int width =
+          assign.lhs_has_range
+              ? std::abs(assign.lhs_msb - assign.lhs_lsb) + 1
+              : Find(assign.lhs).width;
+      Size(&assign.rhs, Find(assign.lhs).is_real ? 0 : width);
+    }
+    for (auto& sw : module_->switches) {
+      Size(&sw.control, 0);
+      Size(&sw.control_n, 0);
+    }
+    for (auto& block : module_->always_blocks) {
+      SizeStatements(&block.statements);
+    }
+    for (auto& task : module_->tasks) {
+      const auto outer = signals_;
+      for (const auto& arg : task.args) {
+        signals_[arg.name] = Signal{arg.width, arg.is_signed, arg.is_real, false};
+      }
+      SizeStatements(&task.body);
+      signals_ = outer;
+    }
+    for (auto& block : module_->always_blocks) {
+      DropUnreadLoopExits(&block.statements);
+    }
+    for (auto& task : module_->tasks) {
+      DropUnreadLoopExits(&task.body);
+    }
+  }
+
+ private:
+  struct Signal {
+    int width = 32;
+    bool is_signed = false;
+    bool is_real = false;
+    bool is_array = false;
+  };
+
+  Signal Find(const std::string& name) const {
+    auto it = signals_.find(name);
+    return it == signals_.end() ? Signal{} : it->second;
+  }
+
+  static bool IsYesNo(char op) {
+    return op != 0 && std::strchr("ENCcWwZX<>LGAO", op) != nullptr;
+  }
+  static bool IsShift(char op) { return op == 'l' || op == 'r' || op == 'R'; }
+
+  /// An operator whose operands take the width of the context.
+  static bool TakesContext(const Expr& expr) {
+    switch (expr.kind) {
+      case ExprKind::kUnary:
+        return expr.operand && (expr.unary_op == '+' || expr.unary_op == '-' ||
+                                expr.unary_op == '~');
+      case ExprKind::kBinary:
+        return expr.lhs && expr.rhs && !IsYesNo(expr.op);
+      case ExprKind::kTernary:
+        return expr.then_expr && expr.else_expr;
+      default:
+        return false;
+    }
+  }
+
+  bool Real(const Expr& expr) const {
+    switch (expr.kind) {
+      case ExprKind::kIdentifier:
+        return Find(expr.ident).is_real;
+      case ExprKind::kNumber:
+        return expr.is_real_literal;
+      case ExprKind::kUnary:
+        return (expr.unary_op == '+' || expr.unary_op == '-') &&
+               expr.operand && Real(*expr.operand);
+      case ExprKind::kBinary:
+        return std::strchr("+-*/p", expr.op) != nullptr && expr.op != 0 &&
+               ((expr.lhs && Real(*expr.lhs)) ||
+                (expr.rhs && Real(*expr.rhs)));
+      case ExprKind::kTernary:
+        return (expr.then_expr && Real(*expr.then_expr)) ||
+               (expr.else_expr && Real(*expr.else_expr));
+      case ExprKind::kIndex: {
+        const Expr* base = expr.base.get();
+        while (base && base->kind == ExprKind::kIndex) {
+          base = base->base.get();
+        }
+        if (!base || base->kind != ExprKind::kIdentifier) {
+          return false;
+        }
+        const Signal signal = Find(base->ident);
+        return signal.is_real && signal.is_array;
+      }
+      case ExprKind::kCall: {
+        static const std::unordered_set<std::string> kRealCalls = {
+            "realtime", "itor", "bitstoreal", "log10", "ln", "exp", "sqrt",
+            "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan",
+            "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh",
+            "atanh"};
+        const bool dollar = !expr.ident.empty() && expr.ident[0] == '$';
+        return kRealCalls.count(dollar ? expr.ident.substr(1) : expr.ident) > 0;
+      }
+      default:
+        return false;
+    }
+  }
+
+  int Width(const Expr& expr) const {
+    switch (expr.kind) {
+      case ExprKind::kIdentifier:
+        return Find(expr.ident).width;
+      case ExprKind::kUnary:
+        if (expr.unary_op == 'K') {
+          return expr.number_width;
+        }
+        if (expr.unary_op == 'C') {
+          return 32;
+        }
+        if (std::strchr("!&|^B", expr.unary_op) != nullptr) {
+          return 1;
+        }
+        return expr.operand ? Width(*expr.operand) : 32;
+      case ExprKind::kBinary: {
+        if (IsYesNo(expr.op)) {
+          return 1;
+        }
+        const int lhs = expr.lhs ? Width(*expr.lhs) : 32;
+        if (IsShift(expr.op) || expr.op == 'p') {
+          return lhs;
+        }
+        return std::max(lhs, expr.rhs ? Width(*expr.rhs) : 32);
+      }
+      case ExprKind::kTernary:
+        return std::max(expr.then_expr ? Width(*expr.then_expr) : 32,
+                        expr.else_expr ? Width(*expr.else_expr) : 32);
+      case ExprKind::kIndex: {
+        const Expr* base = expr.base.get();
+        while (base && base->kind == ExprKind::kIndex) {
+          base = base->base.get();
+        }
+        if (base && base->kind == ExprKind::kIdentifier) {
+          const Signal signal = Find(base->ident);
+          if (signal.is_array && base == expr.base.get()) {
+            return signal.width;
+          }
+        }
+        return 1;
+      }
+      case ExprKind::kCall:
+        if (expr.ident == "$stime") {
+          return 32;
+        }
+        return ExprWidth(expr, *module_);
+      case ExprKind::kConcat: {
+        int total = 0;
+        for (const auto& element : expr.elements) {
+          total += Width(*element);
+        }
+        return total * std::max(0, expr.repeat);
+      }
+      default:
+        return ExprWidth(expr, *module_);
+    }
+  }
+
+  bool Signed(const Expr& expr) const {
+    if (Real(expr)) {
+      return true;
+    }
+    switch (expr.kind) {
+      case ExprKind::kIdentifier:
+        return Find(expr.ident).is_signed;
+      case ExprKind::kNumber:
+        return expr.is_signed || !expr.has_base;
+      case ExprKind::kUnary:
+        if (expr.unary_op == 'K') {
+          return expr.is_signed;
+        }
+        if (expr.unary_op == 'S') {
+          return true;
+        }
+        if (std::strchr("UC&|^!B", expr.unary_op) != nullptr) {
+          return false;
+        }
+        return expr.operand && Signed(*expr.operand);
+      case ExprKind::kBinary:
+        if (IsYesNo(expr.op)) {
+          return false;
+        }
+        if (IsShift(expr.op)) {
+          return expr.lhs && Signed(*expr.lhs);
+        }
+        return expr.lhs && expr.rhs && Signed(*expr.lhs) && Signed(*expr.rhs);
+      case ExprKind::kTernary:
+        return expr.then_expr && expr.else_expr && Signed(*expr.then_expr) &&
+               Signed(*expr.else_expr);
+      case ExprKind::kCall: {
+        const Function* func = FindFunction(*module_, expr.ident);
+        return func && func->is_signed;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /// A leaf at `width` bits; copies of the top bit when `is_signed`.
+  static void Widen(std::unique_ptr<Expr>* expr, int from, int width,
+                    bool is_signed) {
+    const int more = width - from;
+    Expr& leaf = **expr;
+    if (leaf.kind == ExprKind::kNumber && from <= 64 &&
+        (!is_signed ||
+         (((leaf.value_bits | leaf.x_bits | leaf.z_bits) >> (from - 1)) & 1u) ==
+             0u ||
+         (width <= 64 && leaf.x_bits == 0 && leaf.z_bits == 0))) {
+      const uint64_t top = is_signed ? (leaf.value_bits >> (from - 1)) & 1u : 0u;
+      if (top != 0u && from < 64) {
+        const uint64_t fill = MaskForWidth64(width) & ~MaskForWidth64(from);
+        leaf.value_bits |= fill;
+        leaf.number |= fill;
+      }
+      leaf.has_width = true;
+      leaf.number_width = width;
+      if (!is_signed) {
+        leaf.is_signed = false;
+        leaf.has_base = true;
+      }
+      return;
+    }
+    auto wide = std::make_unique<Expr>();
+    wide->kind = ExprKind::kConcat;
+    if (!is_signed) {
+      wide->elements.push_back(MakeNumberExprWidth(0u, more));
+      wide->elements.push_back(std::move(*expr));
+      *expr = std::move(wide);
+      return;
+    }
+    wide->elements.push_back(MakeTernaryExpr(
+        Low(gpga::CloneExpr(leaf), from - 1, from - 1),
+        MakeUnaryExpr('~', MakeNumberExprWidth(0u, more)),
+        MakeNumberExprWidth(0u, more)));
+    wide->elements.push_back(std::move(*expr));
+    *expr = MakeUnaryExpr('S', std::move(wide));
+  }
+
+  /// value[msb:lsb]
+  static std::unique_ptr<Expr> Low(std::unique_ptr<Expr> value, int msb,
+                                   int lsb) {
+    auto bits = std::make_unique<Expr>();
+    bits->kind = ExprKind::kSelect;
+    bits->has_range = true;
+    bits->msb = msb;
+    bits->lsb = lsb;
+    bits->msb_expr = MakeNumberExpr(static_cast<uint64_t>(msb));
+    bits->lsb_expr = MakeNumberExpr(static_cast<uint64_t>(lsb));
+    bits->base = std::move(value);
+    return bits;
+  }
+
+  /// An operand of an operator that works at `width` bits.
+  void Operand(std::unique_ptr<Expr>* expr, int width, bool is_signed,
+               bool drop_sign) {
+    if (!*expr) {
+      return;
+    }
+    if (TakesContext(**expr)) {
+      Push(expr, width, is_signed);
+      return;
+    }
+    Inside(expr);
+    // The generators fill up with zeros by themselves.
+    if ((*expr)->kind == ExprKind::kString || !Signed(**expr)) {
+      return;
+    }
+    const int from = Width(**expr);
+    if (from < width) {
+      Widen(expr, from, width, is_signed);
+    } else if (drop_sign) {
+      *expr = MakeUnaryExpr('U', std::move(*expr));
+    }
+  }
+
+  void Push(std::unique_ptr<Expr>* expr, int width, bool is_signed) {
+    Expr& node = **expr;
+    const bool drop_sign = !is_signed && Signed(node);
+    std::vector<std::unique_ptr<Expr>*> operands;
+    if (node.kind == ExprKind::kUnary) {
+      operands = {&node.operand};
+    } else if (node.kind == ExprKind::kTernary) {
+      Size(&node.condition, 0);
+      operands = {&node.then_expr, &node.else_expr};
+    } else if (IsShift(node.op) || node.op == 'p') {
+      operands = {&node.lhs};
+      Size(&node.rhs, 0);
+    } else {
+      operands = {&node.lhs, &node.rhs};
+    }
+    for (auto* operand : operands) {
+      Operand(operand, width, is_signed, drop_sign);
+    }
+    if (Width(node) >= width) {
+      return;
+    }
+    // Only leaves are left: one at full width widens the operator. A literal
+    // costs nothing.
+    std::unique_ptr<Expr>* chosen = nullptr;
+    for (auto* operand : operands) {
+      if ((*operand)->kind != ExprKind::kString &&
+          (!chosen || (*operand)->kind == ExprKind::kNumber)) {
+        chosen = operand;
+      }
+    }
+    if (chosen) {
+      Widen(chosen, Width(**chosen), width, is_signed);
+    }
+  }
+
+  /// `width`: what the target of the assignment asks for, 0: nothing does.
+  void Size(std::unique_ptr<Expr>* expr, int width) {
+    if (!*expr) {
+      return;
+    }
+    if (Real(**expr)) {
+      Inside(expr);
+      return;
+    }
+    if (!TakesContext(**expr)) {
+      Operand(expr, width, true, false);
+      return;
+    }
+    Push(expr, std::max(Width(**expr), width), Signed(**expr));
+  }
+
+  void Compare(const std::vector<std::unique_ptr<Expr>*>& sides) {
+    int width = 0;
+    bool is_signed = true;
+    bool real = false;
+    for (auto* side : sides) {
+      if (*side) {
+        width = std::max(width, Width(**side));
+        is_signed = is_signed && Signed(**side);
+        real = real || Real(**side);
+      }
+    }
+    for (auto* side : sides) {
+      if (real) {
+        Size(side, 0);
+      } else {
+        Operand(side, width, is_signed, false);
+      }
+    }
+  }
+
+  /// What lies inside an expression that does not take the context's width.
+  void Inside(std::unique_ptr<Expr>* expr) {
+    Expr& node = **expr;
+    switch (node.kind) {
+      case ExprKind::kIdentifier:
+        read_.insert(node.ident);
+        return;
+      case ExprKind::kUnary:
+        if (node.unary_op == 'K') {
+          Cast(expr);
+          return;
+        }
+        Size(&node.operand, 0);
+        return;
+      case ExprKind::kBinary:
+        if (IsYesNo(node.op) && node.op != 'A' && node.op != 'O') {
+          Compare({&node.lhs, &node.rhs});
+          return;
+        }
+        Size(&node.lhs, 0);
+        Size(&node.rhs, 0);
+        return;
+      case ExprKind::kTernary:
+        Size(&node.condition, 0);
+        Size(&node.then_expr, 0);
+        Size(&node.else_expr, 0);
+        return;
+      case ExprKind::kSelect:
+      case ExprKind::kIndex:
+        Size(&node.base, 0);
+        Size(&node.index, 0);
+        Size(&node.msb_expr, 0);
+        Size(&node.lsb_expr, 0);
+        return;
+      case ExprKind::kConcat:
+        for (auto& element : node.elements) {
+          Size(&element, 0);
+        }
+        return;
+      case ExprKind::kCall:
+        for (auto& arg : node.call_args) {
+          Size(&arg, 0);
+        }
+        return;
+      default:
+        return;
+    }
+  }
+
+  void Cast(std::unique_ptr<Expr>* expr) {
+    const int width = (*expr)->number_width;
+    const bool is_signed = (*expr)->is_signed;
+    std::unique_ptr<Expr> value = std::move((*expr)->operand);
+    Size(&value, width);
+    if (!Real(*value)) {
+      const int from = Width(*value);
+      if (from < width && value->kind != ExprKind::kString) {
+        Widen(&value, from, width, Signed(*value));
+      } else if (from > width) {
+        value = Low(std::move(value), width - 1, 0);
+      }
+      if (Signed(*value) != is_signed) {
+        value = MakeUnaryExpr(is_signed ? 'S' : 'U', std::move(value));
+      }
+    }
+    *expr = std::move(value);
+  }
+
+  void SizeAssign(SequentialAssign* assign) {
+    const Signal target = Find(assign->lhs);
+    int width = target.width;
+    if (assign->lhs_indexed_range) {
+      width = assign->lhs_indexed_width;
+    } else if (assign->lhs_has_range) {
+      width = std::abs(assign->lhs_msb - assign->lhs_lsb) + 1;
+    } else if (assign->lhs_index && !target.is_array) {
+      width = 1;
+    }
+    Size(&assign->rhs, target.is_real ? 0 : width);
+    Size(&assign->lhs_index, 0);
+    for (auto& index : assign->lhs_indices) {
+      Size(&index, 0);
+    }
+    Size(&assign->lhs_msb_expr, 0);
+    Size(&assign->lhs_lsb_expr, 0);
+    Size(&assign->delay, 0);
+  }
+
+  /// An unrolled loop leaves its variable behind; mostly nobody asks for it.
+  void DropUnreadLoopExits(std::vector<Statement>* statements) {
+    statements->erase(
+        std::remove_if(statements->begin(), statements->end(),
+                       [&](const Statement& stmt) {
+                         return stmt.kind == StatementKind::kAssign &&
+                                stmt.assign.is_loop_exit &&
+                                read_.count(stmt.assign.lhs) == 0;
+                       }),
+        statements->end());
+    for (auto& stmt : *statements) {
+      for (auto& item : stmt.case_items) {
+        DropUnreadLoopExits(&item.body);
+      }
+      for (auto* body : Bodies(&stmt)) {
+        DropUnreadLoopExits(body);
+      }
+    }
+  }
+
+  static std::vector<std::vector<Statement>*> Bodies(Statement* stmt) {
+    return {&stmt->for_body,      &stmt->while_body,  &stmt->repeat_body,
+            &stmt->delay_body,    &stmt->event_body,  &stmt->wait_body,
+            &stmt->forever_body,  &stmt->fork_branches, &stmt->then_branch,
+            &stmt->else_branch,   &stmt->block,       &stmt->default_branch};
+  }
+
+  void SizeStatements(std::vector<Statement>* statements) {
+    for (auto& stmt : *statements) {
+      SizeStatement(&stmt);
+    }
+  }
+
+  void SizeStatement(Statement* stmt) {
+    SizeAssign(&stmt->assign);
+    Size(&stmt->for_init_rhs, Find(stmt->for_init_lhs).width);
+    Size(&stmt->for_condition, 0);
+    Size(&stmt->for_step_rhs, Find(stmt->for_step_lhs).width);
+    Size(&stmt->while_condition, 0);
+    Size(&stmt->repeat_count, 0);
+    Size(&stmt->delay, 0);
+    Size(&stmt->event_expr, 0);
+    for (auto& item : stmt->event_items) {
+      Size(&item.expr, 0);
+    }
+    Size(&stmt->wait_condition, 0);
+    Size(&stmt->condition, 0);
+    const Task* task = nullptr;
+    for (const auto& candidate : module_->tasks) {
+      if (stmt->kind == StatementKind::kTaskCall &&
+          candidate.name == stmt->task_name) {
+        task = &candidate;
+      }
+    }
+    for (size_t i = 0; i < stmt->task_args.size(); ++i) {
+      const bool sized = task && i < task->args.size() && !task->args[i].is_real;
+      Size(&stmt->task_args[i], sized ? task->args[i].width : 0);
+    }
+    if (stmt->case_expr) {
+      std::vector<std::unique_ptr<Expr>*> sides = {&stmt->case_expr};
+      for (auto& item : stmt->case_items) {
+        for (auto& label : item.labels) {
+          sides.push_back(&label);
+        }
+      }
+      Compare(sides);
+    }
+    for (auto& item : stmt->case_items) {
+      SizeStatements(&item.body);
+    }
+    for (auto* body : Bodies(stmt)) {
+      SizeStatements(body);
+    }
+  }
+
+  Module* module_;
+  std::unordered_map<std::string, Signal> signals_;
+  std::unordered_set<std::string> read_;
+};
+
 }  // namespace
 
 bool Elaborate(const Program& program, ElaboratedDesign* out_design,
@@ -7607,6 +8196,7 @@ bool Elaborate(const Program& program, const std::string& top_name,
   if (verbose_warnings) {
     WarnUndrivenWires(flat, diagnostics, enable_4state);
   }
+  ContextSizer(&flat).Run();
 
   out_design->top = std::move(flat);
   out_design->flat_to_hier = std::move(flat_to_hier);

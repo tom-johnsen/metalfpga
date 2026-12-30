@@ -830,22 +830,7 @@ bool SignalIsReal(const Module& module, const std::string& name) {
 }
 
 bool IsRealLiteralExpr(const Expr& expr) {
-  if (expr.kind != ExprKind::kNumber) {
-    return false;
-  }
-  if (expr.is_real_literal) {
-    return true;
-  }
-  if (!expr.has_width || expr.number_width != 64) {
-    return false;
-  }
-  if (expr.has_base || expr.is_signed) {
-    return false;
-  }
-  if (expr.x_bits != 0 || expr.z_bits != 0) {
-    return false;
-  }
-  return true;
+  return expr.kind == ExprKind::kNumber && expr.is_real_literal;
 }
 
 bool IsArrayNet(const Module& module, const std::string& name,
@@ -1124,6 +1109,32 @@ size_t SelectSpecifyDelayIndex(size_t entry_count, EventEdgeKind edge) {
   return std::min<size_t>(2u, entry_count - 1u);
 }
 
+/// Anything over 64 bits in it? The constant evaluator has no room for that.
+bool ExprHasWidePart(const Expr& expr, const Module& module) {
+  if (ExprWidth(expr, module) > 64) {
+    return true;
+  }
+  for (const auto* part :
+       {&expr.operand, &expr.lhs, &expr.rhs, &expr.condition, &expr.then_expr,
+        &expr.else_expr, &expr.base, &expr.index, &expr.msb_expr,
+        &expr.lsb_expr}) {
+    if (*part && ExprHasWidePart(**part, module)) {
+      return true;
+    }
+  }
+  for (const auto& element : expr.elements) {
+    if (element && ExprHasWidePart(*element, module)) {
+      return true;
+    }
+  }
+  for (const auto& arg : expr.call_args) {
+    if (arg && ExprHasWidePart(*arg, module)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool TryHintEdgeFromConst(const Expr& expr, const Module& module,
                           EventEdgeKind* out_edge) {
   if (!out_edge) {
@@ -1134,7 +1145,8 @@ bool TryHintEdgeFromConst(const Expr& expr, const Module& module,
   }
   const std::unordered_map<std::string, int64_t> kEmptyParams;
   FourStateValue value;
-  if (!EvalConstExpr4State(expr, kEmptyParams, &value, nullptr)) {
+  if (ExprHasWidePart(expr, module) ||
+      !EvalConstExpr4State(expr, kEmptyParams, &value, nullptr)) {
     return false;
   }
   int width = std::max(1, value.width);
@@ -2126,6 +2138,30 @@ std::string StrengthLiteral(Strength strength) {
   return std::to_string(StrengthRank(strength)) + "u";
 }
 
+/// The result of an operator: masked, and unsigned in C++ as well, so that a
+/// later widening neither copies a sign nor brings back bits above it.
+std::string ResultForWidth(const std::string& expr, int width) {
+  if (width == 32) {
+    return "uint(" + expr + ")";
+  }
+  if (width == 64) {
+    return "ulong(" + expr + ")";
+  }
+  return MaskForWidthExpr(expr, width);
+}
+
+/// The amount of a shift, as a uint: never negative, and all of it counts.
+std::string ShiftAmountExpr(const std::string& expr, int width) {
+  std::string amount = MaskForWidthExpr(expr, width);
+  if (width > 64) {
+    amount = "gpga_wide_to_u64_" + std::to_string(width) + "(" + amount + ")";
+  }
+  if (width > 32) {
+    return "uint(min(ulong(" + amount + "), 4294967295ul))";
+  }
+  return "uint(" + amount + ")";
+}
+
 std::string ExtendExpr(const std::string& expr, int expr_width,
                        int target_width) {
   std::string masked = MaskForWidthExpr(expr, expr_width);
@@ -2197,7 +2233,9 @@ std::string SignExtendExpr(const std::string& expr, int expr_width,
     return "(" + cast + "(" + widened + " << " + std::to_string(shift) +
            "u) >> " + std::to_string(shift) + "u)";
   }
-  int width = std::max(expr_width, target_width);
+  // The whole machine word gets the sign: what follows compares, divides and
+  // shifts it as an int or a long.
+  int width = std::max(expr_width, target_width) > 32 ? 64 : 32;
   int shift = width - expr_width;
   std::string masked = MaskForWidthExpr(expr, expr_width);
   std::string cast = SignedCastForWidth(width);
@@ -4120,6 +4158,9 @@ std::string EmitExprSized(const Expr& expr, int target_width,
     }
     return ExtendExpr(raw, expr_width, target_width);
   }
+  if (target_width > 64) {
+    return ExtendExpr(raw, expr_width, target_width);  // narrower, still wide
+  }
   return MaskForWidthExpr(raw, target_width);
 }
 
@@ -5712,7 +5753,7 @@ std::string EmitExpr(const Expr& expr, const Module& module,
         return operand;
       }
       std::string raw = "(" + std::string(1, expr.unary_op) + operand + ")";
-      return MaskForWidthExpr(raw, width);
+      return ResultForWidth(raw, width);
     }
     case ExprKind::kBinary: {
       std::string lhs = EmitExpr(*expr.lhs, module, locals, regs);
@@ -5733,9 +5774,8 @@ std::string EmitExpr(const Expr& expr, const Module& module,
       }
       if (expr.op == 'l' || expr.op == 'r' || expr.op == 'R') {
         int width = lhs_width;
+        rhs = ShiftAmountExpr(rhs, rhs_width);
         if (width > 64) {
-          std::string rhs_shift =
-              EmitExprSized(*expr.rhs, 32, module, locals, regs);
           std::string lhs_ext =
               ExprSigned(*expr.lhs, module)
                   ? SignExtendExpr(lhs, lhs_width, width)
@@ -5746,7 +5786,7 @@ std::string EmitExpr(const Expr& expr, const Module& module,
           } else if (expr.op == 'R' && lhs_signed) {
             func = "gpga_wide_sar_" + std::to_string(width);
           }
-          return func + "(" + lhs_ext + ", uint(" + rhs_shift + "))";
+          return func + "(" + lhs_ext + ", " + rhs + ")";
         }
         std::string zero = ZeroForWidth(width);
         std::string lhs_masked = MaskForWidthExpr(lhs, width);
@@ -5763,10 +5803,14 @@ std::string EmitExpr(const Expr& expr, const Module& module,
           std::string shifted =
               "(" + signed_lhs + " " + op + " " + rhs + ")";
           return "((" + rhs + ") >= " + std::to_string(width) + "u ? " + fill +
-                 " : " + MaskForWidthExpr(shifted, width) + ")";
+                 " : " + ResultForWidth(shifted, width) + ")";
         }
         return "((" + rhs + ") >= " + std::to_string(width) + "u ? " + zero +
-               " : (" + cast + lhs_masked + " " + op + " " + rhs + "))";
+               " : " +
+               ResultForWidth("(" + cast + lhs_masked + " " + op + " " + rhs +
+                                  ")",
+                              width) +
+               ")";
       }
       if (expr.op == 'p') {
         int target_width = lhs_width;
@@ -5801,7 +5845,7 @@ std::string EmitExpr(const Expr& expr, const Module& module,
         }
         std::string call =
             func + "(" + cast + lhs_ext + ", " + cast + rhs_ext + ")";
-        return MaskForWidthExpr(call, target_width);
+        return ResultForWidth(call, target_width);
       }
       if (expr.op == 'E' || expr.op == 'N' || expr.op == 'C' ||
           expr.op == 'c' || expr.op == 'W' || expr.op == 'w' ||
@@ -5881,10 +5925,12 @@ std::string EmitExpr(const Expr& expr, const Module& module,
             func = "gpga_wide_mul_" + std::to_string(target_width);
             break;
           case '/':
-            func = "gpga_wide_div_" + std::to_string(target_width);
+            func = (signed_op ? "gpga_wide_sdiv_" : "gpga_wide_div_") +
+                   std::to_string(target_width);
             break;
           case '%':
-            func = "gpga_wide_mod_" + std::to_string(target_width);
+            func = (signed_op ? "gpga_wide_smod_" : "gpga_wide_mod_") +
+                   std::to_string(target_width);
             break;
           case '&':
             func = "gpga_wide_and_" + std::to_string(target_width);
@@ -5903,7 +5949,7 @@ std::string EmitExpr(const Expr& expr, const Module& module,
       }
       std::string raw =
           "(" + lhs_ext + " " + BinaryOpString(expr.op) + " " + rhs_ext + ")";
-      return MaskForWidthExpr(raw, target_width);
+      return ResultForWidth(raw, target_width);
     }
     case ExprKind::kTernary: {
       std::string cond = expr.condition
@@ -11821,7 +11867,7 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       const bool force_expr =
           assign_rhs_force_exprs.count(expr) > 0u;
       FourStateValue value;
-      if (!force_expr &&
+      if (!force_expr && !ExprHasWidePart(*expr, module) &&
           EvalConstExpr4State(*expr, empty_params, &value, nullptr) &&
           value.width > 0 && value.width <= 64) {
         const uint64_t xz = value.x_bits | value.z_bits;
@@ -13731,6 +13777,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           func = "gpga_wide_div_" + std::to_string(width);
         } else if (std::strcmp(op, "mod") == 0) {
           func = "gpga_wide_mod_" + std::to_string(width);
+        } else if (std::strcmp(op, "sdiv") == 0) {
+          func = "gpga_wide_sdiv_" + std::to_string(width);
+        } else if (std::strcmp(op, "smod") == 0) {
+          func = "gpga_wide_smod_" + std::to_string(width);
         } else if (std::strcmp(op, "pow") == 0) {
           func = "gpga_wide_pow_u_" + std::to_string(width);
         } else if (std::strcmp(op, "spow") == 0) {
@@ -13739,7 +13789,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         std::string val = func + "(" + lhs_val + ", " + rhs_val + ")";
         std::string xz = "((" + any_xz + ") ? " + mask + " : " +
                          drive_zero(width) + ")";
-        if (std::strcmp(op, "div") == 0 || std::strcmp(op, "mod") == 0) {
+        if (std::strcmp(op, "div") == 0 || std::strcmp(op, "mod") == 0 ||
+            std::strcmp(op, "sdiv") == 0 || std::strcmp(op, "smod") == 0) {
           std::string rhs_zero = "!" + wide_any(rhs_val, width);
           std::string bad = "(" + any_xz + " || " + rhs_zero + ")";
           xz = "((" + bad + ") ? " + mask + " : " + drive_zero(width) + ")";
@@ -13773,8 +13824,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                       rhs.val + "))"
                 : "uint(" + rhs.val + ")";
         std::string mask = mask_literal(width);
-        std::string xz_any =
-            rhs_xz + " || " + wide_any(lhs.xz, width);
+        // An unknown amount makes all unknown; unknown bits only move.
+        std::string xz_any = rhs_xz;
         std::string val;
         std::string xz;
         if (std::strcmp(op, "shl") == 0) {
@@ -13784,34 +13835,29 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           val = wide_shr(lhs.val, shift_val, width);
           xz = wide_shr(lhs.xz, shift_val, width);
         } else {
-          std::string sign_xz =
-              "gpga_wide_get_bit_" + std::to_string(width) + "(" + lhs.xz +
-              ", " + std::to_string(width - 1) + "u)";
-          xz_any = "(" + xz_any + " || " + sign_xz + " != 0u)";
           val = wide_sar(lhs.val, shift_val, width);
-          xz = wide_shr(lhs.xz, shift_val, width);
+          xz = wide_sar(lhs.xz, shift_val, width);
         }
-        std::string xz_out =
-            "((" + xz_any + ") ? " + mask + " : " + xz + ")";
+        std::string xz_out = "gpga_wide_select_" + std::to_string(width) + "(" +
+                             xz_any + ", " + mask + ", " + xz + ")";
         return FsExpr{val, xz_out, drive_full(width), width};
       }
       int rhs_width = rhs.width;
-      if (width > 32) {
-        rhs_width = std::min(rhs_width, 64);
-      } else {
-        rhs_width = std::min(rhs_width, 32);
-      }
+      const bool use_64 = width > 32 || rhs_width > 32;
+      rhs_width = std::min(rhs_width, 64);
       if (rhs.width != rhs_width) {
         rhs = fs_resize_expr(rhs, rhs_width);
       }
-      std::string func =
-          std::string("fs_") + op + (width > 32 ? "64" : "32");
-      std::string lhs_base = (width > 32) ? fs_make_expr64(lhs, width)
-                                          : fs_make_expr(lhs, width);
-      std::string rhs_base = (width > 32) ? fs_make_expr64(rhs, rhs_width)
-                                          : fs_make_expr(rhs, rhs_width);
+      std::string func = std::string("fs_") + op + (use_64 ? "64" : "32");
+      std::string lhs_base =
+          use_64 ? fs_make_expr64(lhs, width) : fs_make_expr(lhs, width);
+      std::string rhs_base = use_64 ? fs_make_expr64(rhs, rhs_width)
+                                    : fs_make_expr(rhs, rhs_width);
       std::string base = func + "(" + lhs_base + ", " + rhs_base + ", " +
                          std::to_string(width) + "u)";
+      if (use_64 && width <= 32) {
+        base = "FourState32(" + base + ")";
+      }
       return fs_expr_from_base(base, drive_full(width), width);
     };
 
@@ -14050,6 +14096,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     std::function<std::string(const Expr&)> emit_real_value4;
     std::function<FsExpr(const FsExpr&, int, bool, bool)> maybe_hoist_full;
 
+    constexpr size_t kLongWideExpr = 300;
+    constexpr size_t kLongExpr = 2000;
     emit_expr4 = [&](const Expr& expr) -> FsExpr {
       if (ExprIsRealValue(expr, module)) {
         return emit_expr4_impl(expr);
@@ -14070,6 +14118,13 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         FsExpr temp = emit_cse_temp(value, active_cse);
         active_cse->temps.emplace(key, temp);
         return temp;
+      }
+      // Four-state operators name each operand several times, the wide ones
+      // most of all: without a temporary the text grows with every level.
+      if (!value.is_const && !value.is_string &&
+          value.val.size() + value.xz.size() >
+              (value.width > 64 ? kLongWideExpr : kLongExpr)) {
+        return emit_cse_temp(value, active_cse);
       }
       return value;
     };
@@ -14397,7 +14452,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         return false;
       }
       FourStateValue value;
-      if (!EvalConstExpr4State(expr, kEmptyParams, &value, nullptr)) {
+      if (ExprHasWidePart(expr, module) ||
+          !EvalConstExpr4State(expr, kEmptyParams, &value, nullptr)) {
         return false;
       }
       int width = std::max(ExprWidth(expr, module), value.width);
@@ -14409,6 +14465,60 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       uint64_t drive_bits = mask & ~z_bits;
       *out = fs_const_expr(val_bits, xz_bits, drive_bits, width);
       return true;
+    };
+
+    fs_merge_expr = [&](FsExpr lhs, FsExpr rhs, int width) -> FsExpr {
+      lhs = fs_resize_expr(lhs, width);
+      rhs = fs_resize_expr(rhs, width);
+      if (width > 64) {
+        std::string mask = mask_literal(width);
+        std::string ax = MaskForWidthExpr(lhs.xz, width);
+        std::string bx = MaskForWidthExpr(rhs.xz, width);
+        std::string ak = wide_and(wide_not(ax, width), mask, width);
+        std::string bk = wide_and(wide_not(bx, width), mask, width);
+        std::string same = wide_and(
+            wide_and(wide_not(wide_xor(lhs.val, rhs.val, width), width), ak,
+                     width),
+            bk, width);
+        std::string val = wide_and(lhs.val, same, width);
+        std::string xz = wide_and(mask, wide_not(same, width), width);
+        return FsExpr{val, xz, drive_full(width), width};
+      }
+      std::string func = (width > 32) ? "fs_merge64" : "fs_merge32";
+      std::string base =
+          func + "(" + fs_make_expr(lhs, width) + ", " +
+          fs_make_expr(rhs, width) + ", " + std::to_string(width) + "u)";
+      return fs_expr_from_base(base, drive_full(width), width);
+    };
+
+    // Is a value true? One bit: 1 as soon as any bit is a known 1.
+    auto fs_truth = [&](const FsExpr& expr) -> FsExpr {
+      if (expr.is_real || expr.width == 1) {
+        return expr;
+      }
+      if (expr.is_const && expr.width <= 64) {
+        const bool one = (expr.const_val & ~expr.const_xz) != 0u;
+        return fs_const_expr(one ? 1u : 0u, !one && expr.const_xz != 0u ? 1u : 0u,
+                             1u, 1);
+      }
+      if (expr.width > 64) {
+        std::string xz = MaskForWidthExpr(expr.xz, expr.width);
+        std::string one =
+            wide_any(wide_and(MaskForWidthExpr(expr.val, expr.width),
+                              wide_not(xz, expr.width), expr.width),
+                     expr.width);
+        return FsExpr{"(" + one + " ? 1u : 0u)",
+                      "((!" + one + " && " + wide_any(xz, expr.width) +
+                          ") ? 1u : 0u)",
+                      drive_full(1), 1};
+      }
+      std::string base =
+          expr.width > 32
+              ? "FourState32(fs_red_or64(" + fs_make_expr64(expr, expr.width) +
+                    ", " + std::to_string(expr.width) + "u))"
+              : "fs_red_or32(" + fs_make_expr(expr, expr.width) + ", " +
+                    std::to_string(expr.width) + "u)";
+      return fs_expr_from_base(base, drive_full(1), 1);
     };
 
     emit_expr4_impl = [&](const Expr& expr) -> FsExpr {
@@ -14855,7 +14965,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           return fs_binary(op, lhs, rhs, width, signed_op);
         }
         case ExprKind::kTernary: {
-          FsExpr cond = emit_expr4(*expr.condition);
+          FsExpr cond = fs_truth(emit_expr4(*expr.condition));
           if (active_cse) {
             cond = maybe_hoist_full(cond, active_cse->indent, false, true);
           }
@@ -17335,12 +17445,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         return "(!gpga_double_is_zero(gpga_bits_to_real(" + expr.val + ")))";
       }
       if (expr.width > 64) {
-        return "(!" + wide_any(expr.xz, expr.width) + " && " +
-               wide_any(expr.val, expr.width) + ")";
+        return wide_any(wide_and(expr.val, wide_not(expr.xz, expr.width),
+                                 expr.width),
+                        expr.width);
       }
-      return "(" + expr.xz + " == " + literal_for_width(0, expr.width) +
-             " && " + expr.val + " != " + literal_for_width(0, expr.width) +
-             ")";
+      return "((" + expr.val + " & ~" + expr.xz +
+             ") != " + literal_for_width(0, expr.width) + ")";
     };
 
     auto hoist_full_for_use = [&](FsExpr expr, int indent) -> FsExpr {
@@ -17357,30 +17467,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       }
       *value = (expr.const_val != 0);
       return true;
-    };
-
-    fs_merge_expr = [&](FsExpr lhs, FsExpr rhs, int width) -> FsExpr {
-      lhs = fs_resize_expr(lhs, width);
-      rhs = fs_resize_expr(rhs, width);
-      if (width > 64) {
-        std::string mask = mask_literal(width);
-        std::string ax = MaskForWidthExpr(lhs.xz, width);
-        std::string bx = MaskForWidthExpr(rhs.xz, width);
-        std::string ak = wide_and(wide_not(ax, width), mask, width);
-        std::string bk = wide_and(wide_not(bx, width), mask, width);
-        std::string same = wide_and(
-            wide_and(wide_not(wide_xor(lhs.val, rhs.val, width), width), ak,
-                     width),
-            bk, width);
-        std::string val = wide_and(lhs.val, same, width);
-        std::string xz = wide_and(mask, wide_not(same, width), width);
-        return FsExpr{val, xz, drive_full(width), width};
-      }
-      std::string func = (width > 32) ? "fs_merge64" : "fs_merge32";
-      std::string base =
-          func + "(" + fs_make_expr(lhs, width) + ", " +
-          fs_make_expr(rhs, width) + ", " + std::to_string(width) + "u)";
-      return fs_expr_from_base(base, drive_full(width), width);
     };
 
     auto signal_lvalue4 = [&](const std::string& name, std::string* val,
@@ -29386,16 +29472,24 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "              __gpga_xzs[__gpga_sp - 2u] = __gpga_out_xz;\n";
           out << "              __gpga_widths[__gpga_sp - 2u] = __gpga_width;\n";
           out << "              __gpga_is_real[__gpga_sp - 2u] = __gpga_out_real;\n";
+          out << "              __gpga_sp -= 1u;\n";
+          out << "              break;\n";
+          out << "            }\n";
           if (vm_expr_wide_bits > 64u) {
-            out << "            if (__gpga_width > 64u) {\n";
-            out << "              GpgaWide" << vm_expr_wide_bits
-                << " __gpga_lhs_wide_val = __gpga_wide_vals[__gpga_sp - 2u];\n";
-            out << "              GpgaWide" << vm_expr_wide_bits
-                << " __gpga_rhs_wide_val = __gpga_wide_vals[__gpga_sp - 1u];\n";
-            out << "              GpgaWide" << vm_expr_wide_bits
-                << " __gpga_lhs_wide_xz = __gpga_wide_xzs[__gpga_sp - 2u];\n";
-            out << "              GpgaWide" << vm_expr_wide_bits
-                << " __gpga_rhs_wide_xz = __gpga_wide_xzs[__gpga_sp - 1u];\n";
+            out << "            if (__gpga_width > 64u || __gpga_lhs_width > 64u || __gpga_rhs_width > 64u) {\n";
+            // An operand of up to 64 bits lies on the narrow stack only.
+            for (const char* side : {"lhs", "rhs"}) {
+              const char* slot = side[0] == 'l' ? "2u" : "1u";
+              for (const char* plane : {"val", "xz"}) {
+                out << "              GpgaWide" << vm_expr_wide_bits << " __gpga_"
+                    << side << "_wide_" << plane << " = (__gpga_" << side
+                    << "_width > 64u)\n";
+                out << "                  ? __gpga_wide_" << plane
+                    << "s[__gpga_sp - " << slot << "]\n";
+                out << "                  : gpga_wide_from_u64_" << vm_expr_wide_bits
+                    << "(__gpga_" << plane << "s[__gpga_sp - " << slot << "]);\n";
+              }
+            }
             out << "              __gpga_lhs_wide_val = gpga_sched_vm_wide_mask_value(\n";
             out << "                  __gpga_lhs_wide_val, __gpga_lhs_width);\n";
             out << "              __gpga_rhs_wide_val = gpga_sched_vm_wide_mask_value(\n";
@@ -29629,7 +29723,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "                        : ((__gpga_rhs_width == 0u)\n";
             out << "                               ? 0ul\n";
             out << "                               : ((1ul << __gpga_rhs_width) - 1ul));\n";
-            out << "                    __gpga_shift = (uint)(__gpga_rhs & __gpga_rhs_mask);\n";
+            out << "                    __gpga_shift = (uint)min(__gpga_rhs & __gpga_rhs_mask, 4294967295ul);\n";
             out << "                  }\n";
             out << "                  GpgaWide" << vm_expr_wide_bits
                 << " __gpga_lhs_val = gpga_sched_vm_wide_mask_value(\n";
@@ -29637,7 +29731,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "                  GpgaWide" << vm_expr_wide_bits
                 << " __gpga_lhs_xz = gpga_sched_vm_wide_mask_value(\n";
             out << "                      __gpga_lhs_wide_xz, __gpga_width);\n";
-            out << "                  if (__gpga_shift >= __gpga_width) {\n";
+            out << "                  if (__gpga_shift >= __gpga_width && !(__gpga_signed && __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_ASHR)) {\n";
             out << "                    __gpga_out_val = gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
             out << "                    __gpga_out_xz = gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
             out << "                  } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHL) {\n";
@@ -29652,9 +29746,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 << "(__gpga_lhs_xz, __gpga_shift);\n";
             out << "                  } else {\n";
             out << "                    __gpga_out_val = gpga_wide_sar_" << vm_expr_wide_bits
-                << "(__gpga_lhs_val, __gpga_shift);\n";
-            out << "                    __gpga_out_xz = gpga_wide_shr_" << vm_expr_wide_bits
-                << "(__gpga_lhs_xz, __gpga_shift);\n";
+                << "(gpga_sched_vm_wide_extend(__gpga_lhs_val, __gpga_width, true), __gpga_shift);\n";
+            out << "                    __gpga_out_xz = gpga_wide_sar_" << vm_expr_wide_bits
+                << "(gpga_sched_vm_wide_extend(__gpga_lhs_xz, __gpga_width, true), __gpga_shift);\n";
             out << "                  }\n";
             out << "                }\n";
             out << "              } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_AND ||\n";
@@ -29862,14 +29956,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             out << "            }\n";
           }
           else {
-            out << "            if (__gpga_width > 64u) {\n";
+            out << "            if (__gpga_width > 64u || __gpga_lhs_width > 64u || __gpga_rhs_width > 64u) {\n";
             out << "              __gpga_expr_ok = false;\n";
             out << "              break;\n";
             out << "            }\n";
           }
-          out << "              __gpga_sp -= 1u;\n";
-          out << "              break;\n";
-          out << "            }\n";
           out << "            FourState64 __gpga_lhs_fs =\n";
           out << "                fs_make64(__gpga_lhs, __gpga_lhs_xz, __gpga_lhs_width);\n";
           out << "            FourState64 __gpga_rhs_fs =\n";
@@ -31045,9 +31136,13 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "          } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_MUL) {\n";
           out << "            __gpga_out = fs_mul64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width);\n";
           out << "          } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_DIV) {\n";
-          out << "            __gpga_out = fs_div64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width);\n";
+          out << "            __gpga_out = __gpga_signed\n";
+          out << "                ? fs_sdiv64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width)\n";
+          out << "                : fs_div64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width);\n";
           out << "          } else {\n";
-          out << "            __gpga_out = fs_mod64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width);\n";
+          out << "            __gpga_out = __gpga_signed\n";
+          out << "                ? fs_smod64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width)\n";
+          out << "                : fs_mod64(__gpga_lhs_fs, __gpga_rhs_fs, __gpga_width);\n";
           out << "          }\n";
           out << "        }\n";
           out << "        __gpga_vals[__gpga_sp - 2u] = __gpga_out.val;\n";
@@ -44641,8 +44736,8 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "    } else if (op == GPGA_SCHED_VM_EXPR_BINARY_SHR) {\n";
       out << "      result = (shift >= 64u) ? 0ul : (lhs >> shift);\n";
       out << "    } else if (is_signed) {\n";
-      out << "      long lhs_s = (long)lhs;\n";
-      out << "      result = (shift >= 64u) ? 0ul : (ulong)(lhs_s >> shift);\n";
+      out << "      long lhs_s = gpga_sched_vm_sign64(lhs, lhs_width);\n";
+      out << "      result = (ulong)(lhs_s >> ((shift >= 64u) ? 63u : shift));\n";
       out << "    } else {\n";
       out << "      result = (shift >= 64u) ? 0ul : (lhs >> shift);\n";
       out << "    }\n";
@@ -44654,6 +44749,22 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "    result = lhs ^ rhs;\n";
       out << "  } else if (op == GPGA_SCHED_VM_EXPR_BINARY_XNOR) {\n";
       out << "    result = ~(lhs ^ rhs);\n";
+      out << "  } else if (is_signed && op != GPGA_SCHED_VM_EXPR_BINARY_POW) {\n";
+      out << "    long lhs_s = gpga_sched_vm_sign64(lhs, lhs_width);\n";
+      out << "    long rhs_s = gpga_sched_vm_sign64(rhs, rhs_width);\n";
+      out << "    if (op == GPGA_SCHED_VM_EXPR_BINARY_ADD) {\n";
+      out << "      result = (ulong)lhs_s + (ulong)rhs_s;\n";
+      out << "    } else if (op == GPGA_SCHED_VM_EXPR_BINARY_SUB) {\n";
+      out << "      result = (ulong)lhs_s - (ulong)rhs_s;\n";
+      out << "    } else if (op == GPGA_SCHED_VM_EXPR_BINARY_MUL) {\n";
+      out << "      result = (ulong)lhs_s * (ulong)rhs_s;\n";
+      out << "    } else if (op == GPGA_SCHED_VM_EXPR_BINARY_DIV) {\n";
+      out << "      result = (rhs_s == 0) ? 0ul : (ulong)(lhs_s / rhs_s);\n";
+      out << "    } else if (op == GPGA_SCHED_VM_EXPR_BINARY_MOD) {\n";
+      out << "      result = (rhs_s == 0) ? 0ul : (ulong)(lhs_s % rhs_s);\n";
+      out << "    } else {\n";
+      out << "      return false;\n";
+      out << "    }\n";
       out << "  } else if (op == GPGA_SCHED_VM_EXPR_BINARY_ADD) {\n";
       out << "    result = lhs + rhs;\n";
       out << "  } else if (op == GPGA_SCHED_VM_EXPR_BINARY_SUB) {\n";
@@ -45788,12 +45899,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "                      : ((__gpga_rhs_width == 0u)\n";
         out << "                             ? 0ul\n";
         out << "                             : ((1ul << __gpga_rhs_width) - 1ul));\n";
-        out << "                  __gpga_shift = (uint)(__gpga_rhs & __gpga_rhs_mask);\n";
+        out << "                  __gpga_shift = (uint)min(__gpga_rhs & __gpga_rhs_mask, 4294967295ul);\n";
         out << "                }\n";
         out << "                GpgaWide" << vm_expr_wide_bits
             << " __gpga_lhs_val = gpga_sched_vm_wide_mask_value(\n";
         out << "                    __gpga_lhs_wide_val, __gpga_width);\n";
-        out << "                if (__gpga_shift >= __gpga_width) {\n";
+        out << "                if (__gpga_shift >= __gpga_width && !(__gpga_signed && __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_ASHR)) {\n";
         out << "                  __gpga_out_val = gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
         out << "                } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHL) {\n";
         out << "                  __gpga_out_val = gpga_wide_shl_" << vm_expr_wide_bits
@@ -45803,7 +45914,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             << "(__gpga_lhs_val, __gpga_shift);\n";
         out << "                } else {\n";
         out << "                  __gpga_out_val = gpga_wide_sar_" << vm_expr_wide_bits
-            << "(__gpga_lhs_val, __gpga_shift);\n";
+            << "(gpga_sched_vm_wide_extend(__gpga_lhs_val, __gpga_width, true), __gpga_shift);\n";
         out << "                }\n";
         out << "              } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_AND ||\n";
         out << "                         __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_OR ||\n";
@@ -45874,10 +45985,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "                    }\n";
         out << "                  } else {\n";
         out << "                    if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_DIV) {\n";
-        out << "                      __gpga_out_val = gpga_wide_div_" << vm_expr_wide_bits
+        out << "                      __gpga_out_val = gpga_wide_sdiv_" << vm_expr_wide_bits
             << "(__gpga_lhs_val, __gpga_rhs_val);\n";
         out << "                    } else {\n";
-        out << "                      __gpga_out_val = gpga_wide_mod_" << vm_expr_wide_bits
+        out << "                      __gpga_out_val = gpga_wide_smod_" << vm_expr_wide_bits
             << "(__gpga_lhs_val, __gpga_rhs_val);\n";
         out << "                    }\n";
         out << "                  }\n";
@@ -45994,7 +46105,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "                       __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHR ||\n";
       out << "                       __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_ASHR) {\n";
       out << "              uint __gpga_shift = uint(__gpga_rhs);\n";
-      out << "              if (__gpga_shift >= __gpga_lhs_width) {\n";
+      // A left shift may go into a wider result: concatenations are made so.
+      out << "              if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHL) {\n";
+      out << "                __gpga_result = (__gpga_rhs >= 64ul) ? 0ul : (__gpga_lhs << __gpga_shift);\n";
+      out << "              } else if (__gpga_rhs >= __gpga_lhs_width) {\n";
       out << "                if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_ASHR &&\n";
       out << "                    __gpga_lhs_width > 0u && __gpga_signed) {\n";
       out << "                  ulong __gpga_sign = 1ul << (__gpga_lhs_width - 1u);\n";
@@ -46002,8 +46116,6 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "                } else {\n";
       out << "                  __gpga_result = 0ul;\n";
       out << "                }\n";
-      out << "              } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHL) {\n";
-      out << "                __gpga_result = __gpga_lhs << __gpga_shift;\n";
       out << "              } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHR) {\n";
       out << "                __gpga_result = __gpga_lhs >> __gpga_shift;\n";
       out << "              } else {\n";
@@ -47150,12 +47262,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "                  : ((__gpga_rhs_width == 0u)\n";
         out << "                         ? 0ul\n";
         out << "                         : ((1ul << __gpga_rhs_width) - 1ul));\n";
-        out << "              __gpga_shift = (uint)(__gpga_rhs & __gpga_rhs_mask);\n";
+        out << "              __gpga_shift = (uint)min(__gpga_rhs & __gpga_rhs_mask, 4294967295ul);\n";
         out << "            }\n";
         out << "            GpgaWide" << vm_expr_wide_bits
             << " __gpga_lhs_val = gpga_sched_vm_wide_mask_value(\n";
         out << "                __gpga_lhs_wide_val, __gpga_width);\n";
-        out << "            if (__gpga_shift >= __gpga_width) {\n";
+        out << "            if (__gpga_shift >= __gpga_width && !(__gpga_signed && __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_ASHR)) {\n";
         out << "              __gpga_out_val = gpga_wide_zero_" << vm_expr_wide_bits << "();\n";
         out << "            } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_SHL) {\n";
         out << "              __gpga_out_val = gpga_wide_shl_" << vm_expr_wide_bits
@@ -47165,7 +47277,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             << "(__gpga_lhs_val, __gpga_shift);\n";
         out << "            } else {\n";
         out << "              __gpga_out_val = gpga_wide_sar_" << vm_expr_wide_bits
-            << "(__gpga_lhs_val, __gpga_shift);\n";
+            << "(gpga_sched_vm_wide_extend(__gpga_lhs_val, __gpga_width, true), __gpga_shift);\n";
         out << "            }\n";
         out << "          } else if (__gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_AND ||\n";
         out << "                     __gpga_bop == GPGA_SCHED_VM_EXPR_BINARY_OR ||\n";

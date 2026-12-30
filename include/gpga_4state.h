@@ -23,9 +23,11 @@ static inline uint popcount(uint value) { return __builtin_popcount(value); }
 /**
  * @brief 32-bit four-state value with X/Z mask.
  */
+struct FourState64;
 struct FourState32 {
   uint val; ///< Known 0/1 bits.
   uint xz;  ///< Bits marked X/Z (unknown or high-impedance).
+  operator FourState64() const;
 };
 /**
  * @brief 64-bit four-state value with X/Z mask.
@@ -33,7 +35,16 @@ struct FourState32 {
 struct FourState64 {
   ulong val; ///< Known 0/1 bits.
   ulong xz;  ///< Bits marked X/Z (unknown or high-impedance).
+  /// The lower 32 bits: results of 64-bit operands may be narrow.
+  operator FourState32() const {
+    FourState32 out = {uint(val), uint(xz)};
+    return out;
+  }
 };
+inline FourState32::operator FourState64() const {
+  FourState64 out = {ulong(val), ulong(xz)};
+  return out;
+}
 inline int fs_sign32(uint val, uint width);
 inline long fs_sign64(ulong val, uint width);
 /**

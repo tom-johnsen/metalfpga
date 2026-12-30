@@ -52,6 +52,9 @@ bool ExprIsSigned(const Expr& expr) {
       if (expr.unary_op == 'C') {
         return false;
       }
+      if (expr.unary_op == 'K') {
+        return expr.is_signed;
+      }
       return expr.operand ? ExprIsSigned(*expr.operand) : false;
     case ExprKind::kBinary: {
       bool lhs = expr.lhs ? ExprIsSigned(*expr.lhs) : false;
@@ -259,6 +262,9 @@ bool EvalConstExpr4State(const Expr& expr,
       if (expr.unary_op == '+' || expr.unary_op == '-') {
         width = std::max(width, 32);
       }
+      if (expr.unary_op == 'K') {
+        width = expr.number_width;
+      }
       auto extend_value = [&](const FourStateValue& in_value, int src_width,
                               int dst_width, bool signed_op) -> FourStateValue {
         FourStateValue out = in_value;
@@ -329,7 +335,9 @@ bool EvalConstExpr4State(const Expr& expr,
           *out_value = NormalizeUnknown(value, width);
           return true;
         case 'U':
-          *out_value = NormalizeUnknown(value, width);
+        case 'K':
+          *out_value = expr.unary_op == 'K' ? normalized
+                                            : NormalizeUnknown(value, width);
           return true;
         case 'C': {
           if (normalized.HasXorZ()) {
@@ -481,9 +489,12 @@ bool EvalConstExpr4State(const Expr& expr,
       FourStateValue left =
           NormalizeUnknown(extend_value(lhs, lhs_width, width, signed_cmp),
                            width);
+      // The amount of a shift keeps its own width.
+      const bool is_shift = expr.op == 'l' || expr.op == 'r' || expr.op == 'R';
       FourStateValue right =
-          NormalizeUnknown(extend_value(rhs, rhs_width, width, signed_cmp),
-                           width);
+          is_shift ? NormalizeUnknown(rhs, rhs_width)
+                   : NormalizeUnknown(
+                         extend_value(rhs, rhs_width, width, signed_cmp), width);
       uint64_t mask = MaskForWidth(width);
       switch (expr.op) {
         case '+':
@@ -789,12 +800,15 @@ bool EvalConstExpr4State(const Expr& expr,
           {
             uint64_t shift = right.value_bits;
             if (shift >= static_cast<uint64_t>(width)) {
-              *out_value = MakeKnown(0, width);
-              return true;
+              if (!ExprIsSigned(*expr.lhs)) {
+                *out_value = MakeKnown(0, width);
+                return true;
+              }
+              shift = static_cast<uint64_t>(width) - 1u;  // the sign is left
             }
             FourStateValue out;
             out.width = width;
-            if (signed_cmp) {
+            if (ExprIsSigned(*expr.lhs)) {
               int64_t lv = SignedValue(left.value_bits, width);
               out.value_bits =
                   static_cast<uint64_t>(lv >> static_cast<int64_t>(shift)) &

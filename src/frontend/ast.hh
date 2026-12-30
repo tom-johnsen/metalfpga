@@ -249,6 +249,7 @@ struct SequentialAssign {
   std::unique_ptr<Expr> rhs; ///< Right-hand expression.
   std::unique_ptr<Expr> delay; ///< Optional delay expression.
   bool nonblocking = true; ///< True for nonblocking assignment.
+  bool is_loop_exit = false; ///< Value of a loop variable after unrolling.
 };
 
 /// Statement node kind.

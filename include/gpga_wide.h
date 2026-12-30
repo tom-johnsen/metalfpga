@@ -163,20 +163,19 @@ inline GpgaWide##width gpga_wide_sub_##width(GpgaWide##width a, GpgaWide##width 
   } \
   return gpga_wide_mask_##width(out); \
 } \
+/* With a carry instead of a guarded second shift: in that form Apple's */ \
+/* compiler made 0 of the low byte of (x >> s) << s (2026-12-30). */ \
 /** @param a Input value. @param shift Shift amount. @return Logical left shift. */ \
 inline GpgaWide##width gpga_wide_shl_##width(GpgaWide##width a, uint shift) { \
   if (shift >= width##u) return gpga_wide_zero_##width(); \
   uint word_shift = shift >> 6u; \
   uint bit_shift = shift & 63u; \
   GpgaWide##width out = gpga_wide_zero_##width(); \
-  for (int i = int(words) - 1; i >= 0; --i) { \
-    int src = i - int(word_shift); \
-    if (src < 0) continue; \
-    ulong val = a.w[src] << bit_shift; \
-    if (bit_shift != 0u && src > 0) { \
-      val |= (a.w[src - 1] >> (64u - bit_shift)); \
-    } \
-    out.w[i] = val; \
+  ulong carry = 0ul; \
+  for (uint i = word_shift; i < words; ++i) { \
+    ulong val = a.w[i - word_shift]; \
+    out.w[i] = (val << bit_shift) | carry; \
+    carry = (val >> 1u) >> (63u - bit_shift); \
   } \
   return gpga_wide_mask_##width(out); \
 } \
@@ -347,6 +346,23 @@ inline GpgaWide##width gpga_wide_mod_##width(GpgaWide##width num, GpgaWide##widt
   } \
   return rem; \
 } \
+/** @param num Numerator. @param den Denominator. @return Signed quotient, towards 0. */ \
+inline GpgaWide##width gpga_wide_sdiv_##width(GpgaWide##width num, GpgaWide##width den) { \
+  bool num_neg = gpga_wide_signbit_##width(num) != 0u; \
+  bool den_neg = gpga_wide_signbit_##width(den) != 0u; \
+  if (num_neg) num = gpga_wide_sub_##width(gpga_wide_zero_##width(), num); \
+  if (den_neg) den = gpga_wide_sub_##width(gpga_wide_zero_##width(), den); \
+  GpgaWide##width out = gpga_wide_div_##width(num, den); \
+  return (num_neg != den_neg) ? gpga_wide_sub_##width(gpga_wide_zero_##width(), out) : out; \
+} \
+/** @param num Numerator. @param den Denominator. @return Signed remainder, with the sign of num. */ \
+inline GpgaWide##width gpga_wide_smod_##width(GpgaWide##width num, GpgaWide##width den) { \
+  bool num_neg = gpga_wide_signbit_##width(num) != 0u; \
+  if (num_neg) num = gpga_wide_sub_##width(gpga_wide_zero_##width(), num); \
+  if (gpga_wide_signbit_##width(den) != 0u) den = gpga_wide_sub_##width(gpga_wide_zero_##width(), den); \
+  GpgaWide##width out = gpga_wide_mod_##width(num, den); \
+  return num_neg ? gpga_wide_sub_##width(gpga_wide_zero_##width(), out) : out; \
+} \
 /** @param base Base value. @param exp Exponent value. @return base^exp (unsigned). */ \
 inline GpgaWide##width gpga_wide_pow_u_##width(GpgaWide##width base, GpgaWide##width exp) { \
   ulong exp_u = gpga_wide_to_u64_##width(exp); \
@@ -379,6 +395,8 @@ inline GpgaWide##width gpga_wide_sext_from_u64_##width(ulong value, uint src_wid
       out.w[0] |= upper; \
       for (uint i = 1u; i < words; ++i) { out.w[i] = 0xFFFFFFFFFFFFFFFFul; } \
     } \
+  } else if ((value >> 63u) != 0ul) { \
+    for (uint i = 1u; i < words; ++i) { out.w[i] = 0xFFFFFFFFFFFFFFFFul; } \
   } \
   return gpga_wide_mask_##width(out); \
 }
