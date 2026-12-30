@@ -8,6 +8,9 @@
 #ifndef GPGA_4STATE_H
 #define GPGA_4STATE_H
 
+// A bit is 0 = (val 0, xz 0), 1 = (1, 0), x = (0, 1), z = (1, 1). Operators
+// give x for what they do not know; z only comes from where it is written.
+
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 using namespace metal;
@@ -205,7 +208,8 @@ inline FourState32 fs_merge32(FourState32 a, FourState32 b, uint width) {
   uint ak = (~ax) & mask;
   uint bk = (~bx) & mask;
   uint same = ~(a.val ^ b.val) & ak & bk & mask;
-  FourState32 out = {a.val & same, mask & ~same};
+  uint both_z = a.val & b.val & ax & bx;
+  FourState32 out = {(a.val & same) | both_z, mask & ~same};
   return out;
 }
 /**
@@ -223,7 +227,8 @@ inline FourState64 fs_merge64(FourState64 a, FourState64 b, uint width) {
   ulong ak = (~ax) & mask;
   ulong bk = (~bx) & mask;
   ulong same = ~(a.val ^ b.val) & ak & bk & mask;
-  FourState64 out = {a.val & same, mask & ~same};
+  ulong both_z = a.val & b.val & ax & bx;
+  FourState64 out = {(a.val & same) | both_z, mask & ~same};
   return out;
 }
 /**
@@ -235,7 +240,7 @@ inline FourState64 fs_merge64(FourState64 a, FourState64 b, uint width) {
  */
 inline FourState32 fs_not32(FourState32 a, uint width) {
   uint mask = fs_mask32(width);
-  FourState32 out = {(~a.val) & mask, a.xz & mask};
+  FourState32 out = {~(a.val | a.xz) & mask, a.xz & mask};
   return out;
 }
 /**
@@ -247,7 +252,7 @@ inline FourState32 fs_not32(FourState32 a, uint width) {
  */
 inline FourState64 fs_not64(FourState64 a, uint width) {
   ulong mask = fs_mask64(width);
-  FourState64 out = {(~a.val) & mask, a.xz & mask};
+  FourState64 out = {~(a.val | a.xz) & mask, a.xz & mask};
   return out;
 }
 /**
@@ -613,6 +618,8 @@ inline FourState64 fs_cmp64(ulong value, bool pred) {
  * @return 1-bit four-state result.
  */
 inline FourState32 fs_eq32(FourState32 a, FourState32 b, uint width) {
+  // Two known bits that differ settle it, whatever the others are.
+  if (((a.val ^ b.val) & ~(a.xz | b.xz)) != 0u) return fs_make32(0u, 0u, 1u);
   if ((a.xz | b.xz) != 0u) return fs_allx32(1u);
   return fs_make32((a.val == b.val) ? 1u : 0u, 0u, 1u);
 }
@@ -625,6 +632,8 @@ inline FourState32 fs_eq32(FourState32 a, FourState32 b, uint width) {
  * @return 1-bit four-state result.
  */
 inline FourState64 fs_eq64(FourState64 a, FourState64 b, uint width) {
+  // Two known bits that differ settle it, whatever the others are.
+  if (((a.val ^ b.val) & ~(a.xz | b.xz)) != 0ul) return fs_make64(0ul, 0ul, 1u);
   if ((a.xz | b.xz) != 0ul) return fs_allx64(1u);
   return fs_make64((a.val == b.val) ? 1ul : 0ul, 0ul, 1u);
 }
@@ -637,6 +646,8 @@ inline FourState64 fs_eq64(FourState64 a, FourState64 b, uint width) {
  * @return 1-bit four-state result.
  */
 inline FourState32 fs_ne32(FourState32 a, FourState32 b, uint width) {
+  // Two known bits that differ settle it, whatever the others are.
+  if (((a.val ^ b.val) & ~(a.xz | b.xz)) != 0u) return fs_make32(1u, 0u, 1u);
   if ((a.xz | b.xz) != 0u) return fs_allx32(1u);
   return fs_make32((a.val != b.val) ? 1u : 0u, 0u, 1u);
 }
@@ -649,6 +660,8 @@ inline FourState32 fs_ne32(FourState32 a, FourState32 b, uint width) {
  * @return 1-bit four-state result.
  */
 inline FourState64 fs_ne64(FourState64 a, FourState64 b, uint width) {
+  // Two known bits that differ settle it, whatever the others are.
+  if (((a.val ^ b.val) & ~(a.xz | b.xz)) != 0ul) return fs_make64(1ul, 0ul, 1u);
   if ((a.xz | b.xz) != 0ul) return fs_allx64(1u);
   return fs_make64((a.val != b.val) ? 1ul : 0ul, 0ul, 1u);
 }
@@ -1156,16 +1169,16 @@ inline FourState64 fs_smod64(FourState64 a, FourState64 b, uint width) {
 inline FourState32 fs_sar32(FourState32 a, FourState32 b, uint width) {
   uint mask = fs_mask32(width);
   if (b.xz != 0u) return fs_allx32(width);
-  uint shift = b.val;
   if (width == 0u) return fs_make32(0u, 0u, 0u);
-  uint sign_mask = 1u << (width - 1u);
-  if ((a.xz & sign_mask) != 0u) return fs_allx32(width);
-  uint sign = (a.val & sign_mask) ? mask : 0u;
-  if (shift >= width) return fs_make32(sign, 0u, width);
-  uint fill_mask = (shift == 0u) ? 0u : (~0u << (width - shift));
-  uint shifted_val = (a.val >> shift) | (sign & fill_mask);
-  uint shifted_xz = (a.xz >> shift) & mask;
-  return fs_make32(shifted_val, shifted_xz, width);
+  // The top bit moves in as it is, unknown or not.
+  uint top = 1u << (width - 1u);
+  uint val_sign = (a.val & top) ? mask : 0u;
+  uint xz_sign = (a.xz & top) ? mask : 0u;
+  if (b.val >= width) return fs_make32(val_sign, xz_sign, width);
+  uint shift = uint(b.val);
+  uint fill = (shift == 0u) ? 0u : (~0u << (width - shift));
+  return fs_make32(((a.val & mask) >> shift) | (val_sign & fill),
+                   ((a.xz & mask) >> shift) | (xz_sign & fill), width);
 }
 /**
  * @brief Arithmetic right shift on 64-bit four-state values.
@@ -1178,16 +1191,16 @@ inline FourState32 fs_sar32(FourState32 a, FourState32 b, uint width) {
 inline FourState64 fs_sar64(FourState64 a, FourState64 b, uint width) {
   ulong mask = fs_mask64(width);
   if (b.xz != 0ul) return fs_allx64(width);
-  ulong shift = b.val;
   if (width == 0u) return fs_make64(0ul, 0ul, 0u);
-  ulong sign_mask = 1ul << (width - 1u);
-  if ((a.xz & sign_mask) != 0ul) return fs_allx64(width);
-  ulong sign = (a.val & sign_mask) ? mask : 0ul;
-  if (shift >= width) return fs_make64(sign, 0ul, width);
-  ulong fill_mask = (shift == 0u) ? 0ul : (~0ul << (width - shift));
-  ulong shifted_val = (a.val >> shift) | (sign & fill_mask);
-  ulong shifted_xz = (a.xz >> shift) & mask;
-  return fs_make64(shifted_val, shifted_xz, width);
+  // The top bit moves in as it is, unknown or not.
+  ulong top = 1ul << (width - 1u);
+  ulong val_sign = (a.val & top) ? mask : 0ul;
+  ulong xz_sign = (a.xz & top) ? mask : 0ul;
+  if (b.val >= width) return fs_make64(val_sign, xz_sign, width);
+  uint shift = uint(b.val);
+  ulong fill = (shift == 0u) ? 0ul : (~0ul << (width - shift));
+  return fs_make64(((a.val & mask) >> shift) | (val_sign & fill),
+                   ((a.xz & mask) >> shift) | (xz_sign & fill), width);
 }
 
 /**
@@ -1318,12 +1331,7 @@ inline FourState64 fs_log_or64(FourState64 a, FourState64 b, uint width) {
  * @return True when the case comparison succeeds.
  */
 inline bool fs_case_eq32(FourState32 a, FourState32 b, uint width) {
-  uint mask = fs_mask32(width);
-  uint ax = a.xz & mask;
-  uint bx = b.xz & mask;
-  if ((ax ^ bx) != 0u) return false;
-  uint known = (~(ax | bx)) & mask;
-  return ((a.val ^ b.val) & known) == 0u;
+  return (((a.val ^ b.val) | (a.xz ^ b.xz)) & fs_mask32(width)) == 0u;
 }
 /**
  * @brief Case equality for 64-bit four-state values (=== semantics).
@@ -1334,12 +1342,7 @@ inline bool fs_case_eq32(FourState32 a, FourState32 b, uint width) {
  * @return True when the case comparison succeeds.
  */
 inline bool fs_case_eq64(FourState64 a, FourState64 b, uint width) {
-  ulong mask = fs_mask64(width);
-  ulong ax = a.xz & mask;
-  ulong bx = b.xz & mask;
-  if ((ax ^ bx) != 0ul) return false;
-  ulong known = (~(ax | bx)) & mask;
-  return ((a.val ^ b.val) & known) == 0ul;
+  return (((a.val ^ b.val) | (a.xz ^ b.xz)) & fs_mask64(width)) == 0ul;
 }
 /**
  * @brief Case equality with ignore mask for 32-bit values (casez semantics).
@@ -1351,11 +1354,9 @@ inline bool fs_case_eq64(FourState64 a, FourState64 b, uint width) {
  * @return True when the case comparison succeeds.
  */
 inline bool fs_casez32(FourState32 a, FourState32 b, uint ignore_mask, uint width) {
-  uint mask = fs_mask32(width);
-  uint ignore = ignore_mask & mask;
-  uint cared = (~ignore) & mask;
-  if ((a.xz & cared) != 0u) return false;
-  return ((a.val ^ b.val) & cared) == 0u;
+  // A z on either side matches anything.
+  uint ignore = ignore_mask | (a.val & a.xz) | (b.val & b.xz);
+  return (((a.val ^ b.val) | (a.xz ^ b.xz)) & ~ignore & fs_mask32(width)) == 0u;
 }
 /**
  * @brief Case equality with ignore mask for 64-bit values (casez semantics).
@@ -1367,11 +1368,9 @@ inline bool fs_casez32(FourState32 a, FourState32 b, uint ignore_mask, uint widt
  * @return True when the case comparison succeeds.
  */
 inline bool fs_casez64(FourState64 a, FourState64 b, ulong ignore_mask, uint width) {
-  ulong mask = fs_mask64(width);
-  ulong ignore = ignore_mask & mask;
-  ulong cared = (~ignore) & mask;
-  if ((a.xz & cared) != 0ul) return false;
-  return ((a.val ^ b.val) & cared) == 0ul;
+  // A z on either side matches anything.
+  ulong ignore = ignore_mask | (a.val & a.xz) | (b.val & b.xz);
+  return (((a.val ^ b.val) | (a.xz ^ b.xz)) & ~ignore & fs_mask64(width)) == 0ul;
 }
 /**
  * @brief Case equality treating X/Z as don't-care for 32-bit values (casex).
@@ -1398,6 +1397,25 @@ inline bool fs_casex64(FourState64 a, FourState64 b, uint width) {
   ulong mask = fs_mask64(width);
   ulong cared = (~(a.xz | b.xz)) & mask;
   return ((a.val ^ b.val) & cared) == 0ul;
+}
+
+// Moving bits around in the VM keeps what they are, z included.
+inline FourState64 fs_join64(FourState64 a, FourState64 b) {
+  FourState64 out = {a.val | b.val, a.xz | b.xz};
+  return out;
+}
+inline FourState64 fs_keep64(FourState64 a, FourState64 mask) {
+  FourState64 out = {a.val & mask.val, a.xz & mask.val};
+  return out;
+}
+/// value[at], value[at +: n]: what lies past the end is x.
+inline FourState64 fs_pick64(FourState64 a, FourState64 at, uint width) {
+  ulong mask = fs_mask64(width);
+  if (at.xz != 0ul || at.val >= width) return fs_allx64(width);
+  uint shift = uint(at.val);
+  FourState64 out = {(a.val & mask) >> shift,
+                     ((a.xz & mask) >> shift) | (mask & ~(mask >> shift))};
+  return out;
 }
 
 #endif  // GPGA_4STATE_H

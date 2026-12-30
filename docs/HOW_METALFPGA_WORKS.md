@@ -1081,8 +1081,12 @@ never settles (`assign a = ~a;`) ends the run with an error.
 Elaboration (`DelayLowering`) turns each delayed driver into a process: it waits
 for a new value, hands it over after the delay, and takes back a value that is
 still on its way (inertial delay, so pulses shorter than the delay vanish). Rise,
-fall and turn-off delays count; of min:typ:max the typical one does. Times are
-plain numbers: `` `timescale `` does not scale them.
+fall and turn-off delays count; of min:typ:max the typical one does.
+
+**Time scale**: the simulation counts in the finest precision of the design.
+While a module is inlined, its delays are rounded to its own precision and turned
+into ticks, `$time` and `$realtime` are turned back into its unit, and the values
+that a `%t` prints into ticks. So the GPU only ever sees whole numbers.
 
 **Widths and signs:**
 

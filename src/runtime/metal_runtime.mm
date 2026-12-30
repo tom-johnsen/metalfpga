@@ -4348,7 +4348,9 @@ bool BuildBufferSpecs(const ModuleInfo& module, const MetalKernel& kernel,
     if (total == 0) {
       total = 1;
     }
-    return total;
+    // The signals come in another order here: a short one at the end must not
+    // make the buffer shorter than the layout, where a long one may be last.
+    return align8(total);
   };
   specs->clear();
   const auto& indices = kernel.BufferIndices();

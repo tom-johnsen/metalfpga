@@ -14,18 +14,20 @@ can emit Metal kernels and host-side scaffolding for execution.
   state, such as latches and Muller C-elements. So clockless designs run too.
 - Expression widths and signs follow IEEE 1364-2005; values may be wider than
   64 bits.
-- 56 regression tests are compared line by line with Icarus Verilog, in up to
+- `` `timescale `` with fractional delays, `real` numbers and all real functions,
+  and x and z kept apart from literal to VCD file.
+- 72 regression tests are compared line by line with Icarus Verilog, in up to
   four modes each: `scripts/run_sched_semantics_tests.sh`.
 
 Known gaps:
 
 - Large designs are slow: PicoRV32 compiles and runs, but only at a few hertz
   (January 2026, not measured since).
-- A blocking `{a, b} = {b, a}` does not swap.
-- `` `timescale `` does not scale times, and fractional delays (`#2.5`) do not
-  compile yet.
-- `z` prints as `x`.
-- `$monitor` prints at once instead of at the end of the time step.
+- The first design with `real` numbers compiles the real library, which takes
+  about two minutes; after that it comes from `artifacts/metal_libs`.
+- A non-blocking write to a part of an array element, followed by a blocking
+  write to the same element in the same time step, overwrites the whole element.
+- `x[i +: n]` with a negative `i` is x altogether, also the bits inside `x`.
 
 ## Components
 

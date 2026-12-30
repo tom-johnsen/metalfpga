@@ -844,12 +844,10 @@ bool PreprocessVerilogInternal(
         if (active && directives) {
           size_t arg_pos = line.find_first_not_of(" \t", pos);
           if (arg_pos != std::string::npos) {
-            size_t arg_end = arg_pos;
-            while (arg_end < line.size() &&
-                   !std::isspace(static_cast<unsigned char>(line[arg_end])) &&
-                   line[arg_end] != '/') {
-              ++arg_end;
-            }
+            // Unit and precision: "10 ns / 1ps", up to a comment.
+            size_t arg_end = std::min(line.find("//", arg_pos),
+                                      line.find("/*", arg_pos));
+            arg_end = std::min(arg_end, line.size());
             if (arg_end > arg_pos) {
               directives->push_back(DirectiveEvent{
                   DirectiveKind::kTimescale,
@@ -10773,7 +10771,7 @@ class Parser {
         auto make_empty_arg = []() -> std::unique_ptr<Expr> {
           auto expr = std::make_unique<Expr>();
           expr->kind = ExprKind::kString;
-          expr->string_value.clear();
+          expr->string_value = " ";  // what "a,,b" prints between a and b
           return expr;
         };
         while (true) {
@@ -12319,11 +12317,33 @@ class Parser {
     return left;
   }
 
+  /// Two symbols without anything between them: "~&", "^~".
+  bool SymbolPair(const char* first, const char* second) {
+    return Peek().kind == TokenKind::kSymbol && Peek().text == first &&
+           Peek(1).kind == TokenKind::kSymbol && Peek(1).text == second &&
+           Peek(1).line == Peek().line && Peek(1).column == Peek().column + 1;
+  }
+
   std::unique_ptr<Expr> ParseBitwiseXor() {
     auto left = ParseBitwiseAnd();
-    while (MatchSymbol("^")) {
+    while (true) {
+      const bool negated = SymbolPair("~", "^");
+      if (negated) {
+        MatchSymbol("~");
+      }
+      if (!MatchSymbol("^")) {
+        break;
+      }
+      // "a ^~ b" needs nothing: a ^ (~b) is the same.
       auto right = ParseBitwiseAnd();
       left = MakeBinary('^', std::move(left), std::move(right));
+      if (negated) {
+        auto inverted = std::make_unique<Expr>();
+        inverted->kind = ExprKind::kUnary;
+        inverted->unary_op = '~';
+        inverted->operand = std::move(left);
+        left = std::move(inverted);
+      }
     }
     return left;
   }
@@ -12434,6 +12454,22 @@ class Parser {
       expr->kind = ExprKind::kUnary;
       expr->unary_op = '!';
       expr->operand = ParseUnary();
+      return expr;
+    }
+    // Negated reductions give one bit, whatever the width around them.
+    if (SymbolPair("~", "&") || SymbolPair("~", "|") || SymbolPair("~", "^") ||
+        SymbolPair("^", "~")) {
+      const char op = Peek().text == "^" ? '^' : Peek(1).text[0];
+      MatchSymbol(Peek().text.c_str());
+      MatchSymbol(Peek().text.c_str());
+      auto reduction = std::make_unique<Expr>();
+      reduction->kind = ExprKind::kUnary;
+      reduction->unary_op = op;
+      reduction->operand = ParseUnary();
+      auto expr = std::make_unique<Expr>();
+      expr->kind = ExprKind::kUnary;
+      expr->unary_op = '!';
+      expr->operand = std::move(reduction);
       return expr;
     }
     if (MatchSymbol("~")) {

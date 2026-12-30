@@ -129,11 +129,27 @@ FourStateValue AllX(int width) {
   return out;
 }
 
+/// 1 as soon as one bit is a known 1, 0 when all are known 0, else x.
+FourStateValue Truth(const FourStateValue& value) {
+  const uint64_t unknown = value.x_bits | value.z_bits;
+  if ((value.value_bits & ~unknown) != 0u) {
+    return MakeKnown(1, 1);
+  }
+  return unknown != 0u ? AllX(1) : MakeKnown(0, 1);
+}
+
+/// Two known bits that differ settle a comparison.
+bool KnownToDiffer(const FourStateValue& a, const FourStateValue& b) {
+  return ((a.value_bits ^ b.value_bits) &
+          ~(a.x_bits | a.z_bits | b.x_bits | b.z_bits)) != 0u;
+}
+
 FourStateValue MergeUnknown(const FourStateValue& a, const FourStateValue& b) {
   int width = std::max(ValueWidth(a), ValueWidth(b));
   FourStateValue left = NormalizeUnknown(a, width);
   FourStateValue right = NormalizeUnknown(b, width);
   uint64_t mask = MaskForWidth(width);
+  const uint64_t both_z = a.z_bits & b.z_bits & mask;
   uint64_t left_known = (~left.x_bits) & mask;
   uint64_t right_known = (~right.x_bits) & mask;
   uint64_t same = ~(left.value_bits ^ right.value_bits) & left_known &
@@ -141,8 +157,8 @@ FourStateValue MergeUnknown(const FourStateValue& a, const FourStateValue& b) {
   FourStateValue out;
   out.width = width;
   out.value_bits = left.value_bits & same;
-  out.x_bits = mask & ~same;
-  out.z_bits = 0;
+  out.x_bits = mask & ~same & ~both_z;
+  out.z_bits = both_z;
   return out;
 }
 
@@ -324,15 +340,13 @@ bool EvalConstExpr4State(const Expr& expr,
             *out_value = ResizeValue(out, width);
           }
           return true;
-        case '!':
-          if (normalized.HasXorZ()) {
-            *out_value = AllX(1);
-          } else {
-            *out_value = MakeKnown(normalized.value_bits == 0 ? 1u : 0u, 1);
-          }
+        case '!': {
+          const FourStateValue truth = Truth(normalized);
+          *out_value = truth.HasXorZ() ? truth : MakeKnown(truth.value_bits ^ 1u, 1);
           return true;
+        }
         case 'S':
-          *out_value = NormalizeUnknown(value, width);
+          *out_value = ResizeValue(value, width);
           return true;
         case 'U':
         case 'K':
@@ -647,28 +661,38 @@ bool EvalConstExpr4State(const Expr& expr,
             *out_value = out;
           }
           return true;
-        case 'A':
-          if (left.HasXorZ() || right.HasXorZ()) {
-            *out_value = AllX(1);
+        case 'A': {
+          const FourStateValue one = Truth(left);
+          const FourStateValue two = Truth(right);
+          auto settles = [](const FourStateValue& value) {
+            return !value.HasXorZ() && value.value_bits == 0u;
+          };
+          if (settles(one) || settles(two)) {
+            *out_value = MakeKnown(0, 1);
           } else {
-            *out_value =
-                MakeKnown((left.value_bits != 0 && right.value_bits != 0) ? 1
-                                                                          : 0,
-                          1);
+            *out_value = one.HasXorZ() || two.HasXorZ() ? AllX(1)
+                                                        : MakeKnown(1, 1);
           }
           return true;
-        case 'O':
-          if (left.HasXorZ() || right.HasXorZ()) {
-            *out_value = AllX(1);
+        }
+        case 'O': {
+          const FourStateValue one = Truth(left);
+          const FourStateValue two = Truth(right);
+          auto settles = [](const FourStateValue& value) {
+            return !value.HasXorZ() && value.value_bits == 1u;
+          };
+          if (settles(one) || settles(two)) {
+            *out_value = MakeKnown(1, 1);
           } else {
-            *out_value =
-                MakeKnown((left.value_bits != 0 || right.value_bits != 0) ? 1
-                                                                          : 0,
-                          1);
+            *out_value = one.HasXorZ() || two.HasXorZ() ? AllX(1)
+                                                        : MakeKnown(0, 1);
           }
           return true;
+        }
         case 'E':
-          if (left.HasXorZ() || right.HasXorZ()) {
+          if (KnownToDiffer(left, right)) {
+            *out_value = MakeKnown(0, 1);
+          } else if (left.HasXorZ() || right.HasXorZ()) {
             *out_value = AllX(1);
           } else {
             *out_value =
@@ -676,7 +700,9 @@ bool EvalConstExpr4State(const Expr& expr,
           }
           return true;
         case 'N':
-          if (left.HasXorZ() || right.HasXorZ()) {
+          if (KnownToDiffer(left, right)) {
+            *out_value = MakeKnown(1, 1);
+          } else if (left.HasXorZ() || right.HasXorZ()) {
             *out_value = AllX(1);
           } else {
             *out_value =
@@ -768,8 +794,8 @@ bool EvalConstExpr4State(const Expr& expr,
             FourStateValue out;
             out.width = width;
             out.value_bits = (left.value_bits << shift) & mask;
-            out.x_bits = (left.x_bits << shift) & mask;
-            out.z_bits = 0;
+            out.z_bits = ((lhs.z_bits & mask) << shift) & mask;
+            out.x_bits = (left.x_bits << shift) & mask & ~out.z_bits;
             *out_value = out;
           }
           return true;
@@ -787,8 +813,8 @@ bool EvalConstExpr4State(const Expr& expr,
             FourStateValue out;
             out.width = width;
             out.value_bits = (left.value_bits >> shift) & mask;
-            out.x_bits = (left.x_bits >> shift) & mask;
-            out.z_bits = 0;
+            out.z_bits = ((lhs.z_bits & mask) >> shift) & mask;
+            out.x_bits = (left.x_bits >> shift) & mask & ~out.z_bits;
             *out_value = out;
           }
           return true;
@@ -816,7 +842,7 @@ bool EvalConstExpr4State(const Expr& expr,
             } else {
               out.value_bits = (left.value_bits >> shift) & mask;
             }
-            out.x_bits = (left.x_bits >> shift) & mask;
+            out.x_bits = (left.x_bits >> shift) & mask & ~out.z_bits;
             out.z_bits = 0;
             *out_value = out;
           }
@@ -833,6 +859,7 @@ bool EvalConstExpr4State(const Expr& expr,
       if (!EvalConstExpr4State(*expr.condition, params, &cond, error)) {
         return false;
       }
+      cond = Truth(cond);
       if (cond.HasXorZ()) {
         FourStateValue then_value;
         FourStateValue else_value;

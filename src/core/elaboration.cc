@@ -524,6 +524,8 @@ struct ParamBindings {
 };
 
 const std::unordered_map<std::string, std::string>* g_task_renames = nullptr;
+/// The instance whose statements are being cloned, for "%m".
+std::string g_scope_path;
 
 std::unique_ptr<Expr> SimplifyExpr(std::unique_ptr<Expr> expr,
                                    const Module& module);
@@ -585,6 +587,8 @@ bool CloneStatement(
     const std::function<std::string(const std::string&)>& rename,
     const ParamBindings& params, const Module& source_module,
     const Module& flat_module, Statement* out, Diagnostics* diagnostics);
+std::unique_ptr<Expr> TimeInUnits(std::unique_ptr<Expr> time,
+                                  const Module& source);
 bool EvalConstExprValueWithFunctions(const Expr& expr,
                                      const ParamBindings& params,
                                      const Module& module, int64_t* out_value,
@@ -2567,6 +2571,10 @@ std::unique_ptr<Expr> LowerSystemFunctionCall(
     call->kind = ExprKind::kCall;
     call->ident = expr.ident;
     call->call_args = std::move(arg_clones);
+    if (expr.ident == "$realtime" || expr.ident == "$time" ||
+        expr.ident == "$stime") {
+      return TimeInUnits(std::move(call), module);
+    }
     return call;
   }
   if (expr.ident == "$fopen" || expr.ident == "$fgetc" ||
@@ -2719,7 +2727,7 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
         }
         out->call_args.push_back(std::move(cloned));
       }
-      return out;
+      return module ? TimeInUnits(std::move(out), *module) : std::move(out);
     }
     if (!expr.ident.empty() && expr.ident.front() == '$') {
         if (!module) {
@@ -3036,6 +3044,240 @@ std::unique_ptr<Expr> CloneExprWithParamsImpl(
   return out;
 }
 
+/// `timescale unit / precision, as powers of ten of a second.
+struct TimeScale {
+  int unit = -9;
+  int precision = -9;
+};
+
+TimeScale ParseTimeScale(const std::string& text) {
+  auto power = [](std::string part) {
+    part.erase(std::remove_if(part.begin(), part.end(),
+                              [](unsigned char c) { return std::isspace(c); }),
+               part.end());
+    int exponent = 0;
+    size_t i = 0;
+    for (; i < part.size() && std::isdigit(static_cast<unsigned char>(part[i]));
+         ++i) {
+      exponent += part[i] == '0' ? 1 : 0;
+    }
+    const std::string unit = part.substr(i);
+    const std::pair<const char*, int> units[] = {
+        {"s", 0}, {"ms", -3}, {"us", -6}, {"ns", -9}, {"ps", -12}, {"fs", -15}};
+    for (const auto& known : units) {
+      if (unit == known.first) {
+        return exponent + known.second;
+      }
+    }
+    return -9;
+  };
+  TimeScale scale;
+  const size_t slash = text.find('/');
+  scale.unit = power(text.substr(0, slash));
+  scale.precision =
+      slash == std::string::npos ? scale.unit : power(text.substr(slash + 1));
+  scale.precision = std::min(scale.precision, scale.unit);
+  return scale;
+}
+
+/// One tick of the simulation: the finest precision in the design.
+int g_tick = -9;
+
+uint64_t PowerOfTen(int exponent) {
+  uint64_t value = 1u;
+  for (; exponent > 0; --exponent) {
+    value *= 10u;
+  }
+  return value;
+}
+
+/// Ticks in one unit of the module.
+uint64_t TicksPerUnit(const Module& module) {
+  return PowerOfTen(ParseTimeScale(module.timescale).unit - g_tick);
+}
+
+std::string TimeScaleName(int exponent) {
+  static const char* const kUnits[] = {"fs", "ps", "ns", "us", "ms", "s"};
+  const int above = exponent + 15;
+  return std::to_string(PowerOfTen(above % 3)) + kUnits[std::min(5, above / 3)];
+}
+
+/// The precision of every module below `module`.
+void FindTick(const Program& program, const Module& module,
+              std::unordered_set<std::string>* seen, int* tick) {
+  if (!seen->insert(module.name).second) {
+    return;
+  }
+  *tick = std::min(*tick, ParseTimeScale(module.timescale).precision);
+  for (const auto& instance : module.instances) {
+    if (const Module* inner = FindModule(program, instance.module_name)) {
+      FindTick(program, *inner, seen, tick);
+    }
+  }
+}
+
+std::unique_ptr<Expr> MakeRealExpr(double value) {
+  auto literal = std::make_unique<Expr>();
+  literal->kind = ExprKind::kNumber;
+  literal->is_real_literal = true;
+  std::memcpy(&literal->value_bits, &value, sizeof(value));
+  literal->number = literal->value_bits;
+  return literal;
+}
+
+std::unique_ptr<Expr> MakeCall(const char* name, std::unique_ptr<Expr> arg) {
+  auto call = std::make_unique<Expr>();
+  call->kind = ExprKind::kCall;
+  call->ident = name;
+  call->call_args.push_back(std::move(arg));
+  return call;
+}
+
+bool IsRealCall(const std::string& ident) {
+  static const std::unordered_set<std::string> kRealCalls = {
+      "realtime", "itor", "bitstoreal", "log10", "ln", "exp", "sqrt", "pow",
+      "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+      "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"};
+  const bool dollar = !ident.empty() && ident[0] == '$';
+  return kRealCalls.count(dollar ? ident.substr(1) : ident) > 0;
+}
+
+bool IsRealIn(const Expr& expr, const Module& flat) {
+  switch (expr.kind) {
+    case ExprKind::kIdentifier:
+      return SignalIsReal(flat, expr.ident);
+    case ExprKind::kNumber:
+      return expr.is_real_literal;
+    case ExprKind::kUnary:
+      return (expr.unary_op == '+' || expr.unary_op == '-') && expr.operand &&
+             IsRealIn(*expr.operand, flat);
+    case ExprKind::kBinary:
+      return expr.op != 0 && std::strchr("+-*/p", expr.op) != nullptr &&
+             ((expr.lhs && IsRealIn(*expr.lhs, flat)) ||
+              (expr.rhs && IsRealIn(*expr.rhs, flat)));
+    case ExprKind::kTernary:
+      return (expr.then_expr && IsRealIn(*expr.then_expr, flat)) ||
+             (expr.else_expr && IsRealIn(*expr.else_expr, flat));
+    case ExprKind::kIndex:
+      return expr.base && expr.base->kind == ExprKind::kIdentifier &&
+             SignalIsReal(flat, expr.base->ident);
+    case ExprKind::kCall:
+      return IsRealCall(expr.ident);
+    default:
+      return false;
+  }
+}
+
+/// A delay of the module in ticks: rounded to the module's precision.
+std::unique_ptr<Expr> DelayInTicks(std::unique_ptr<Expr> delay,
+                                   const Module& source, const Module& flat) {
+  if (!delay) {
+    return delay;
+  }
+  const TimeScale scale = ParseTimeScale(source.timescale);
+  const uint64_t steps = PowerOfTen(scale.unit - scale.precision);
+  const uint64_t ticks = PowerOfTen(scale.precision - g_tick);
+  if (IsRealIn(*delay, flat)) {
+    if (delay->kind == ExprKind::kNumber) {
+      double value = 0.0;
+      std::memcpy(&value, &delay->value_bits, sizeof(value));
+      const double rounded = std::max(0.0, std::round(value * steps));
+      return MakeNumberExprWidth(static_cast<uint64_t>(rounded) * ticks, 64);
+    }
+    auto value = MakeBinaryExpr(
+        '+',
+        MakeBinaryExpr('*', std::move(delay),
+                       MakeRealExpr(static_cast<double>(steps))),
+        MakeRealExpr(std::nextafter(0.5, 0.0)));
+    auto whole = std::make_unique<Expr>();
+    whole->kind = ExprKind::kConcat;
+    whole->elements.push_back(MakeCall(
+        "$rtoi",
+        MakeCall("$floor", MakeBinaryExpr('/', gpga::CloneExpr(*value),
+                                          MakeRealExpr(4294967296.0)))));
+    whole->elements.push_back(MakeCall("$rtoi", std::move(value)));
+    delay = std::move(whole);
+    return ticks == 1u ? std::move(delay)
+                       : MakeBinaryExpr('*', std::move(delay),
+                                        MakeNumberExprWidth(ticks, 64));
+  }
+  if (steps * ticks == 1u) {
+    return delay;
+  }
+  return SimplifyExpr(MakeBinaryExpr('*', std::move(delay),
+                                     MakeNumberExprWidth(steps * ticks, 64)),
+                      flat);
+}
+
+/// $time, $stime and $realtime count ticks; the module wants its own unit.
+std::unique_ptr<Expr> TimeInUnits(std::unique_ptr<Expr> time,
+                                  const Module& source) {
+  const uint64_t ticks = TicksPerUnit(source);
+  if (ticks == 1u) {
+    return time;
+  }
+  if (time->ident == "$realtime") {
+    return MakeBinaryExpr('/', std::move(time),
+                          MakeRealExpr(static_cast<double>(ticks)));
+  }
+  const bool is_short = time->ident == "$stime";
+  time->ident = "$time";
+  auto units = MakeBinaryExpr(
+      '/',
+      MakeBinaryExpr('+', std::move(time), MakeNumberExprWidth(ticks / 2u, 64)),
+      MakeNumberExprWidth(ticks, 64));
+  if (is_short) {
+    units = MakeBinaryExpr('&', std::move(units),
+                           MakeNumberExprWidth(0xFFFFFFFFu, 64));
+  }
+  return units;
+}
+
+/// "%t" takes a time in the module's unit; the host counts in ticks.
+void TimesToTicks(std::vector<std::unique_ptr<Expr>>* args,
+                  const Module& source, const Module& flat) {
+  const uint64_t ticks = TicksPerUnit(source);
+  if (ticks == 1u) {
+    return;
+  }
+  std::string asked;
+  for (auto& arg : *args) {
+    if (!arg) {
+      continue;
+    }
+    if (!asked.empty()) {
+      if (asked.front() == 't') {
+        arg = IsRealIn(*arg, flat)
+                  ? MakeBinaryExpr('*', std::move(arg),
+                                   MakeRealExpr(static_cast<double>(ticks)))
+                  : MakeBinaryExpr('*', std::move(arg),
+                                   MakeNumberExprWidth(ticks, 64));
+      }
+      asked.erase(0, 1);
+      continue;
+    }
+    if (arg->kind != ExprKind::kString) {
+      continue;
+    }
+    const std::string& text = arg->string_value;
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '%') {
+        continue;
+      }
+      do {
+        ++i;
+      } while (i < text.size() &&
+               (std::isdigit(static_cast<unsigned char>(text[i])) != 0 ||
+                text[i] == '.' || text[i] == '-'));
+      if (i < text.size() && text[i] != '%' && text[i] != 'm' &&
+          text[i] != 'M') {
+        asked += static_cast<char>(
+            std::tolower(static_cast<unsigned char>(text[i])));
+      }
+    }
+  }
+}
+
 bool CloneStatement(
     const Statement& statement,
     const std::function<std::string(const std::string&)>& rename,
@@ -3191,8 +3433,9 @@ bool CloneStatement(
       if (!out->assign.delay) {
         return false;
       }
-      out->assign.delay =
-          SimplifyExpr(std::move(out->assign.delay), flat_module);
+      out->assign.delay = DelayInTicks(
+          SimplifyExpr(std::move(out->assign.delay), flat_module),
+          source_module, flat_module);
     } else {
       out->assign.delay = nullptr;
     }
@@ -3527,7 +3770,9 @@ bool CloneStatement(
       if (!out->delay) {
         return false;
       }
-      out->delay = SimplifyExpr(std::move(out->delay), flat_module);
+      out->delay =
+          DelayInTicks(SimplifyExpr(std::move(out->delay), flat_module),
+                       source_module, flat_module);
     }
     for (const auto& body_stmt : statement.delay_body) {
       Statement cloned;
@@ -3650,6 +3895,23 @@ bool CloneStatement(
         return false;
       }
       out->task_args.push_back(std::move(cloned_arg));
+    }
+    if (!out->task_name.empty() && out->task_name.front() == '$') {
+      for (auto& arg : out->task_args) {
+        size_t at = 0;
+        while (arg && arg->kind == ExprKind::kString &&
+               (at = arg->string_value.find('%', at)) != std::string::npos) {
+          const char spec =
+              at + 1 < arg->string_value.size() ? arg->string_value[at + 1] : 0;
+          if (spec == 'm' || spec == 'M') {
+            arg->string_value.replace(at, 2, g_scope_path);
+            at += g_scope_path.size();
+          } else {
+            at += 2;
+          }
+        }
+      }
+      TimesToTicks(&out->task_args, source_module, flat_module);
     }
     return true;
   }
@@ -6588,6 +6850,8 @@ bool InlineModule(const Program& program, const Module& module,
         if (!(cloned->*part)) {
           return false;
         }
+        cloned->*part = DelayInTicks(
+            SimplifyExpr(gpga::CloneExpr(*(cloned->*part)), *out), module, *out);
       }
     }
     return true;
@@ -6637,6 +6901,8 @@ bool InlineModule(const Program& program, const Module& module,
   }
   const auto* prev_task_renames = g_task_renames;
   g_task_renames = &task_renames;
+  const std::string prev_scope_path = g_scope_path;
+  g_scope_path = hier_prefix;
 
   if (prefix.empty()) {
     out->name = module.name;
@@ -6953,6 +7219,9 @@ bool InlineModule(const Program& program, const Module& module,
     return true;
   };
 
+  auto clone_limit = [&](const std::unique_ptr<Expr>& expr) {
+    return DelayInTicks(clone_timing_expr(expr), module, *out);
+  };
   for (const auto& check : module.timing_checks) {
     TimingCheck flattened;
     flattened.name = check.name;
@@ -6968,12 +7237,12 @@ bool InlineModule(const Program& program, const Module& module,
     if (!clone_timing_event(check.ref_event, &flattened.ref_event)) {
       return false;
     }
-    flattened.limit.min = clone_timing_expr(check.limit.min);
-    flattened.limit.typ = clone_timing_expr(check.limit.typ);
-    flattened.limit.max = clone_timing_expr(check.limit.max);
-    flattened.limit2.min = clone_timing_expr(check.limit2.min);
-    flattened.limit2.typ = clone_timing_expr(check.limit2.typ);
-    flattened.limit2.max = clone_timing_expr(check.limit2.max);
+    flattened.limit.min = clone_limit(check.limit.min);
+    flattened.limit.typ = clone_limit(check.limit.typ);
+    flattened.limit.max = clone_limit(check.limit.max);
+    flattened.limit2.min = clone_limit(check.limit2.min);
+    flattened.limit2.typ = clone_limit(check.limit2.typ);
+    flattened.limit2.max = clone_limit(check.limit2.max);
     if ((check.limit.min && !flattened.limit.min) ||
         (check.limit.typ && !flattened.limit.typ) ||
         (check.limit.max && !flattened.limit.max) ||
@@ -7056,9 +7325,9 @@ bool InlineModule(const Program& program, const Module& module,
         find_pathpulse(path.pulse_input, path.target.lhs);
     if (pulse) {
       flattened.has_pulse = true;
-      flattened.pulse_reject.min = clone_timing_expr(pulse->reject.min);
-      flattened.pulse_reject.typ = clone_timing_expr(pulse->reject.typ);
-      flattened.pulse_reject.max = clone_timing_expr(pulse->reject.max);
+      flattened.pulse_reject.min = clone_limit(pulse->reject.min);
+      flattened.pulse_reject.typ = clone_limit(pulse->reject.typ);
+      flattened.pulse_reject.max = clone_limit(pulse->reject.max);
       if ((pulse->reject.min && !flattened.pulse_reject.min) ||
           (pulse->reject.typ && !flattened.pulse_reject.typ) ||
           (pulse->reject.max && !flattened.pulse_reject.max)) {
@@ -7066,9 +7335,9 @@ bool InlineModule(const Program& program, const Module& module,
       }
       if (pulse->has_error) {
         flattened.has_pulse_error = true;
-        flattened.pulse_error.min = clone_timing_expr(pulse->error.min);
-        flattened.pulse_error.typ = clone_timing_expr(pulse->error.typ);
-        flattened.pulse_error.max = clone_timing_expr(pulse->error.max);
+        flattened.pulse_error.min = clone_limit(pulse->error.min);
+        flattened.pulse_error.typ = clone_limit(pulse->error.typ);
+        flattened.pulse_error.max = clone_limit(pulse->error.max);
         if ((pulse->error.min && !flattened.pulse_error.min) ||
             (pulse->error.typ && !flattened.pulse_error.typ) ||
             (pulse->error.max && !flattened.pulse_error.max)) {
@@ -7079,9 +7348,9 @@ bool InlineModule(const Program& program, const Module& module,
     flattened.delays.reserve(path.delays.size());
     for (const auto& delay : path.delays) {
       TimingCheckLimit cloned;
-      cloned.min = clone_timing_expr(delay.min);
-      cloned.typ = clone_timing_expr(delay.typ);
-      cloned.max = clone_timing_expr(delay.max);
+      cloned.min = clone_limit(delay.min);
+      cloned.typ = clone_limit(delay.typ);
+      cloned.max = clone_limit(delay.max);
       if ((delay.min && !cloned.min) || (delay.typ && !cloned.typ) ||
           (delay.max && !cloned.max)) {
         return false;
@@ -7606,6 +7875,7 @@ bool InlineModule(const Program& program, const Module& module,
   }
 
   g_task_renames = prev_task_renames;
+  g_scope_path = prev_scope_path;
   stack->erase(module.name);
   return true;
 }
@@ -7872,6 +8142,63 @@ class DelayLowering {
   std::vector<Net> nets_;
 };
 
+/// $displayh, $writeo, $fstrobeb, ...: the plain task, with a format of its own
+/// in front of every value that no format asks for.
+void LowerDisplayRadix(std::vector<Statement>* statements) {
+  static const std::unordered_set<std::string> kTasks = {
+      "$display", "$write", "$strobe", "$monitor",
+      "$fdisplay", "$fwrite", "$fstrobe", "$fmonitor"};
+  for (auto& stmt : *statements) {
+    const std::string& name = stmt.task_name;
+    if (stmt.kind == StatementKind::kTaskCall && name.size() > 2 &&
+        std::strchr("bho", name.back()) != nullptr &&
+        kTasks.count(name.substr(0, name.size() - 1)) > 0) {
+      const std::string format = std::string("%") + name.back();
+      const size_t first = name[1] == 'f' ? 1u : 0u;
+      std::vector<std::unique_ptr<Expr>> args;
+      size_t asked = first;
+      for (auto& arg : stmt.task_args) {
+        if (arg && arg->kind == ExprKind::kString && asked == 0) {
+          const std::string& text = arg->string_value;
+          for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '%') {
+              continue;
+            }
+            do {
+              ++i;
+            } while (i < text.size() && (std::isdigit(text[i]) != 0 ||
+                                         text[i] == '.' || text[i] == '-'));
+            if (i < text.size() && text[i] != '%' && text[i] != 'm' &&
+                text[i] != 'M') {
+              ++asked;
+            }
+          }
+        } else if (asked > 0) {
+          --asked;
+        } else {
+          auto own = std::make_unique<Expr>();
+          own->kind = ExprKind::kString;
+          own->string_value = format;
+          args.push_back(std::move(own));
+        }
+        args.push_back(std::move(arg));
+      }
+      stmt.task_args = std::move(args);
+      stmt.task_name.pop_back();
+    }
+    for (auto& item : stmt.case_items) {
+      LowerDisplayRadix(&item.body);
+    }
+    for (auto* body :
+         {&stmt.for_body, &stmt.while_body, &stmt.repeat_body, &stmt.delay_body,
+          &stmt.event_body, &stmt.wait_body, &stmt.forever_body,
+          &stmt.fork_branches, &stmt.then_branch, &stmt.else_branch,
+          &stmt.block, &stmt.default_branch}) {
+      LowerDisplayRadix(body);
+    }
+  }
+}
+
 /// "{a, b} = {b, a}" and "a = @(posedge clk) b" read their right side before
 /// they write or wait. Where that can make a difference the value goes through
 /// a register of its own first.
@@ -8010,7 +8337,8 @@ class HeldValues {
 /// and of concatenated targets; none are left afterwards.
 class ContextSizer {
  public:
-  explicit ContextSizer(Module* module) : module_(module) {
+  ContextSizer(Module* module, bool four_state) : module_(module) {
+    four_state_ = four_state;
     for (const auto& net : module->nets) {
       signals_[net.name] =
           Signal{net.width, net.is_signed, net.is_real,
@@ -8120,13 +8448,7 @@ class ContextSizer {
         return signal.is_real && signal.is_array;
       }
       case ExprKind::kCall: {
-        static const std::unordered_set<std::string> kRealCalls = {
-            "realtime", "itor", "bitstoreal", "log10", "ln", "exp", "sqrt",
-            "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan",
-            "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh",
-            "atanh"};
-        const bool dollar = !expr.ident.empty() && expr.ident[0] == '$';
-        return kRealCalls.count(dollar ? expr.ident.substr(1) : expr.ident) > 0;
+return IsRealCall(expr.ident);
       }
       default:
         return false;
@@ -8260,6 +8582,17 @@ class ContextSizer {
     }
     auto wide = std::make_unique<Expr>();
     wide->kind = ExprKind::kConcat;
+    if (is_signed && four_state_) {
+      // The top bit as it is: 0, 1, x or z.
+      auto copies = std::make_unique<Expr>();
+      copies->kind = ExprKind::kConcat;
+      copies->repeat = more;
+      copies->elements.push_back(Low(gpga::CloneExpr(leaf), from - 1, from - 1));
+      wide->elements.push_back(std::move(copies));
+      wide->elements.push_back(std::move(*expr));
+      *expr = MakeUnaryExpr('S', std::move(wide));
+      return;
+    }
     if (!is_signed) {
       wide->elements.push_back(MakeNumberExprWidth(0u, more));
       wide->elements.push_back(std::move(*expr));
@@ -8440,6 +8773,13 @@ class ContextSizer {
     }
   }
 
+  /// A negative index must stay one, not become a small positive one.
+  void SizeIndex(std::unique_ptr<Expr>* expr) {
+    if (*expr) {
+      Size(expr, Signed(**expr) && (*expr)->kind != ExprKind::kNumber ? 32 : 0);
+    }
+  }
+
   void Compare(const std::vector<std::unique_ptr<Expr>*>& sides) {
     int width = 0;
     bool is_signed = true;
@@ -8508,9 +8848,9 @@ class ContextSizer {
       case ExprKind::kSelect:
       case ExprKind::kIndex:
         Size(&node.base, 0);
-        Size(&node.index, 0);
-        Size(&node.msb_expr, 0);
-        Size(&node.lsb_expr, 0);
+        SizeIndex(&node.index);
+        SizeIndex(&node.msb_expr);
+        SizeIndex(&node.lsb_expr);
         return;
       case ExprKind::kConcat:
         for (auto& element : node.elements) {
@@ -8568,12 +8908,12 @@ class ContextSizer {
     } else {
       Size(&assign->rhs, width);
     }
-    Size(&assign->lhs_index, 0);
+    SizeIndex(&assign->lhs_index);
     for (auto& index : assign->lhs_indices) {
-      Size(&index, 0);
+      SizeIndex(&index);
     }
-    Size(&assign->lhs_msb_expr, 0);
-    Size(&assign->lhs_lsb_expr, 0);
+    SizeIndex(&assign->lhs_msb_expr);
+    SizeIndex(&assign->lhs_lsb_expr);
     Size(&assign->delay, 0);
   }
 
@@ -8653,6 +8993,7 @@ class ContextSizer {
   }
 
   Module* module_;
+  static inline bool four_state_ = false;
   std::unordered_map<std::string, Signal> signals_;
   std::unordered_set<std::string> read_;
 };
@@ -8705,6 +9046,10 @@ bool Elaborate(const Program& program, const std::string& top_name,
   }
 
   Module flat;
+  g_tick = ParseTimeScale(top->timescale).precision;
+  std::unordered_set<std::string> timed;
+  FindTick(program, *top, &timed, &g_tick);
+  flat.timescale = TimeScaleName(g_tick);
   ParamBindings top_params;
   if (!BuildParamBindings(*top, nullptr, nullptr, &top_params, diagnostics)) {
     return false;
@@ -8728,6 +9073,12 @@ bool Elaborate(const Program& program, const std::string& top_name,
         net.array_dims.front().size = 2;
       }
     }
+  }
+  for (auto& block : flat.always_blocks) {
+    LowerDisplayRadix(&block.statements);
+  }
+  for (auto& task : flat.tasks) {
+    LowerDisplayRadix(&task.body);
   }
   DelayLowering(&flat).Run();
   HeldValues(&flat).Run();
@@ -8779,7 +9130,7 @@ bool Elaborate(const Program& program, const std::string& top_name,
   if (verbose_warnings) {
     WarnUndrivenWires(flat, diagnostics, enable_4state);
   }
-  ContextSizer(&flat).Run();
+  ContextSizer(&flat, enable_4state).Run();
 
   out_design->top = std::move(flat);
   out_design->flat_to_hier = std::move(flat_to_hier);

@@ -3298,6 +3298,15 @@ int ParseTimescaleExponent(const std::string& timescale) {
   return unit_exp + mag_exp;
 }
 
+/// IEEE 1364: x or z when the whole digit is that, X when a part is x, Z when
+/// a part is z and none is x.
+char UnknownDigit(uint64_t value, uint64_t xz, uint64_t full) {
+  if ((xz & ~value) != 0ull) {
+    return xz == full && (value & xz) == 0ull ? 'x' : 'X';
+  }
+  return xz == full ? 'z' : 'Z';
+}
+
 std::string FormatBits(uint64_t value, uint64_t xz, uint32_t width, int base,
                        bool has_xz) {
   if (width == 0u) {
@@ -3323,11 +3332,8 @@ std::string FormatBits(uint64_t value, uint64_t xz, uint32_t width, int base,
     int shift = i * group;
     uint64_t group_mask = ((1ull << group) - 1ull) << shift;
     if (has_xz && (xz & group_mask) != 0ull) {
-      // IEEE 1364: a digit whose bits are all unknown prints x, a partly
-      // unknown digit prints X. (Computed values do not keep X and Z apart,
-      // so Z is not distinguished.)
-      const uint64_t full = group_mask & mask;
-      out.push_back((xz & group_mask) == full ? 'x' : 'X');
+      out.push_back(UnknownDigit(value & group_mask, xz & group_mask,
+                                 group_mask & mask));
       continue;
     }
     uint64_t digit = (value >> shift) & ((1ull << group) - 1ull);
@@ -3394,7 +3400,8 @@ std::string FormatWideBits(const std::vector<uint64_t>& value_words,
   out.reserve(static_cast<size_t>(digits));
   for (int i = digits - 1; i >= 0; --i) {
     int shift = i * group;
-    bool group_xz = false;
+    uint64_t group_xz = 0;
+    uint64_t group_full = 0;
     uint64_t digit = 0;
     for (int bit = 0; bit < group; ++bit) {
       int bit_index = shift + bit;
@@ -3402,14 +3409,15 @@ std::string FormatWideBits(const std::vector<uint64_t>& value_words,
         continue;
       }
       if (has_xz && WideBit(xz_words, static_cast<uint32_t>(bit_index))) {
-        group_xz = true;
+        group_xz |= (1ull << bit);
       }
+      group_full |= (1ull << bit);
       if (WideBit(value_words, static_cast<uint32_t>(bit_index))) {
         digit |= (1ull << bit);
       }
     }
-    if (has_xz && group_xz) {
-      out.push_back('x');
+    if (group_xz != 0u) {
+      out.push_back(UnknownDigit(digit, group_xz, group_full));
       continue;
     }
     if (base == 16) {
@@ -3482,14 +3490,40 @@ std::string ApplyPadding(std::string text, int width, bool zero_pad) {
   return std::string(pad_len, pad_char) + text;
 }
 
+/// `ticks` as $timeformat asks for it.
+std::string FormatTime(double ticks) {
+  const double scaled =
+      ticks * std::pow(10.0, g_timescale_exp - g_time_format.units);
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(g_time_format.precision) << scaled
+      << g_time_format.suffix;
+  return ApplyPadding(oss.str(), g_time_format.min_width, false);
+}
+
 std::string FormatNumeric(const gpga::ServiceArgView& arg, char spec,
                           bool has_xz) {
+  if (arg.kind == gpga::ServiceArgKind::kReal) {
+    double value = 0.0;
+    std::memcpy(&value, &arg.value, sizeof(value));
+    if (spec == 't' && g_time_format.active) {
+      return FormatTime(value);
+    }
+    return std::to_string(std::llround(value));
+  }
   if (arg.kind == gpga::ServiceArgKind::kWide && !arg.wide_value.empty()) {
     const std::vector<uint64_t>& val = arg.wide_value;
     const std::vector<uint64_t>& xz = arg.wide_xz;
     if (has_xz && WideHasXz(xz) &&
         (spec == 'd' || spec == 'u' || spec == 't')) {
-      return "x";
+      uint64_t some_x = 0u;
+      uint64_t not_all = 0u;
+      for (uint32_t bit = 0u; bit < arg.width; ++bit) {
+        some_x |= WideBit(xz, bit) && !WideBit(val, bit) ? 1u : 0u;
+        not_all |= WideBit(xz, bit) && WideBit(val, bit) ? 2u : 0u;
+        not_all |= WideBit(xz, bit) ? 0u : 4u;
+      }
+      return std::string(1, some_x ? (not_all ? 'X' : 'x')
+                                   : ((not_all & 4u) ? 'Z' : 'z'));
     }
     if (spec == 'b') {
       return FormatWideBits(val, xz, arg.width, 2, has_xz);
@@ -3507,7 +3541,8 @@ std::string FormatNumeric(const gpga::ServiceArgView& arg, char spec,
   }
   if (has_xz && arg.xz != 0u &&
       (spec == 'd' || spec == 'u' || spec == 't')) {
-    return "x";
+    return std::string(
+        1, UnknownDigit(arg.value, arg.xz, MaskForWidth(arg.width)));
   }
   uint32_t width = arg.width;
   if (spec == 'b') {
@@ -3526,15 +3561,7 @@ std::string FormatNumeric(const gpga::ServiceArgView& arg, char spec,
     if (has_xz && arg.xz != 0u) {
       return "x";
     }
-    double scaled = static_cast<double>(arg.value) *
-                    std::pow(10.0,
-                             static_cast<double>(g_timescale_exp -
-                                                 g_time_format.units));
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(g_time_format.precision) << scaled;
-    std::string text = oss.str();
-    text = ApplyPadding(text, g_time_format.min_width, false);
-    return text + g_time_format.suffix;
+    return FormatTime(static_cast<double>(arg.value));
   }
   if (spec == 'u' || !arg.is_signed) {
     uint64_t mask = MaskForWidth(width);
@@ -3598,6 +3625,7 @@ PackedStateLayout BuildPackedStateLayout(const gpga::Module& module,
   for (const auto& port : module.ports) {
     port_names.insert(port.name);
   }
+  const bool dumps_waves = gpga::DumpsWaves(module);
   std::vector<std::string> reg_names;
   for (const auto& net : module.nets) {
     if (net.array_size > 0) {
@@ -3606,7 +3634,7 @@ PackedStateLayout BuildPackedStateLayout(const gpga::Module& module,
     if (port_names.count(net.name) > 0 || net.type == gpga::NetType::kTrireg) {
       continue;
     }
-    if (net.type == gpga::NetType::kReg ||
+    if (net.type == gpga::NetType::kReg || dumps_waves ||
         scheduled_reads.count(net.name) > 0) {
       reg_names.push_back(net.name);
     }
@@ -3742,6 +3770,24 @@ std::string FormatArg(const gpga::ServiceArgView& arg, char spec, int precision,
   return FormatNumeric(arg, spec, has_xz);
 }
 
+/// What "%d" and "%t" leave room for: the longest value of that width.
+int DecimalRoom(const gpga::ServiceArgView& arg) {
+  if (arg.kind == gpga::ServiceArgKind::kReal) {
+    return 0;
+  }
+  const double digits_per_bit = 0.30102999566398120;
+  if (arg.is_signed && arg.width > 1u) {
+    return 1 + static_cast<int>(std::ceil((arg.width - 1u) * digits_per_bit));
+  }
+  return static_cast<int>(std::ceil(arg.width * digits_per_bit));
+}
+
+/// "%0h": without the zeros in front.
+std::string DropLeadingZeros(const std::string& text) {
+  const size_t first = text.find_first_not_of('0');
+  return first == std::string::npos ? "0" : text.substr(first);
+}
+
 std::string FormatWithSpec(const std::string& fmt,
                            const std::vector<gpga::ServiceArgView>& args,
                            size_t start_index,
@@ -3767,6 +3813,12 @@ std::string FormatWithSpec(const std::string& fmt,
     int width = 0;
     int precision = -1;
     size_t j = i + 1;
+    bool left = false;
+    if (j < fmt.size() && fmt[j] == '-') {
+      left = true;
+      ++j;
+    }
+    const size_t digits_begin = j;
     if (j < fmt.size() && fmt[j] == '0') {
       zero_pad = true;
       ++j;
@@ -3775,6 +3827,7 @@ std::string FormatWithSpec(const std::string& fmt,
       width = (width * 10) + (fmt[j] - '0');
       ++j;
     }
+    const bool sized = j > digits_begin;
     if (j < fmt.size() && fmt[j] == '.') {
       ++j;
       precision = 0;
@@ -3828,15 +3881,30 @@ std::string FormatWithSpec(const std::string& fmt,
         if (!text.empty()) {
           text += "_";
         }
-        // Computed 4-state values do not keep X and Z apart (the value bit
-        // under an X/Z bit is not reliable), so every unknown bit is StX.
-        (void)one;
-        text += unknown ? "StX" : (one ? "St1" : "St0");
+        text += unknown ? (one ? "HiZ" : "StX") : (one ? "St1" : "St0");
       }
+    } else if (spec == 'c') {
+      text = std::string(1, static_cast<char>(args[arg_index].value & 0xFFu));
     } else {
-      text = FormatArg(args[arg_index], spec, precision, strings, has_xz);
+      const auto& arg = args[arg_index];
+      text = FormatArg(arg, spec, precision, strings, has_xz);
+      if (!sized && spec == 'd') {
+        width = DecimalRoom(arg);
+      } else if (!sized && spec == 't' && !g_time_format.active) {
+        width = 20;
+      } else if (zero_pad && width == 0 &&
+                 (spec == 'h' || spec == 'x' || spec == 'b' || spec == 'o')) {
+        text = DropLeadingZeros(text);
+      }
     }
     ++arg_index;
+    if (left) {
+      if (static_cast<int>(text.size()) < width) {
+        text.append(static_cast<size_t>(width) - text.size(), ' ');
+      }
+      oss << text;
+      continue;
+    }
     oss << ApplyPadding(std::move(text), width, zero_pad);
   }
   if (next_index) {
@@ -3850,17 +3918,19 @@ std::string FormatDefaultArgs(const std::vector<gpga::ServiceArgView>& args,
                               bool has_xz) {
   std::ostringstream oss;
   for (size_t i = 0; i < args.size(); ++i) {
-    if (i > 0) {
-      oss << " ";
-    }
     const auto& arg = args[i];
     if (arg.kind == gpga::ServiceArgKind::kString ||
         arg.kind == gpga::ServiceArgKind::kIdent) {
       oss << ResolveString(strings, static_cast<uint32_t>(arg.value));
     } else if (arg.kind == gpga::ServiceArgKind::kReal) {
-      oss << FormatReal(arg, 'g', -1, has_xz);
+      char text[64];
+      double value = 0.0;
+      std::memcpy(&value, &arg.value, sizeof(value));
+      std::snprintf(text, sizeof(text), "%#g", value);
+      oss << (has_xz && arg.xz != 0u ? "x" : text);
     } else {
-      oss << FormatNumeric(arg, 'd', has_xz);
+      oss << ApplyPadding(FormatNumeric(arg, 'd', has_xz), DecimalRoom(arg),
+                          false);
     }
   }
   return oss.str();
@@ -3891,8 +3961,8 @@ std::string FormatDisplayLine(const std::string& fmt,
       break;
     }
   }
-  if (!later_format) {
-    return fmt.empty() ? FormatDefaultArgs(args, strings, has_xz) : head;
+  if (!later_format && fmt.empty()) {
+    return FormatDefaultArgs(args, strings, has_xz);
   }
   std::string out = head;
   size_t i = next;
@@ -3908,11 +3978,6 @@ std::string FormatDisplayLine(const std::string& fmt,
       continue;
     }
     std::vector<gpga::ServiceArgView> one(1, args[i]);
-    // Keep the existing convention for unformatted values: separated by a
-    // space from what precedes them.
-    if (!out.empty()) {
-      out += " ";
-    }
     out += FormatDefaultArgs(one, strings, has_xz);
     ++i;
   }
@@ -4591,7 +4656,7 @@ class VcdWriter {
       bool bit_xz = (xz & mask) != 0ull;
       bool bit_val = (val & mask) != 0ull;
       if (bit_xz) {
-        bits.push_back(bit_val ? 'x' : 'z');
+        bits.push_back(bit_val ? 'z' : 'x');
       } else {
         bits.push_back(bit_val ? '1' : '0');
       }
@@ -4623,7 +4688,7 @@ class VcdWriter {
       bool bit_val = word_index < val_words.size() &&
                      (val_words[word_index] & mask) != 0ull;
       if (bit_xz) {
-        bits.push_back(bit_val ? 'x' : 'z');
+        bits.push_back(bit_val ? 'z' : 'x');
       } else {
         bits.push_back(bit_val ? '1' : '0');
       }
@@ -4816,7 +4881,7 @@ bool ParseMemValue(const std::string& token_in, bool is_hex, uint32_t width,
         uint64_t mask = 1ull << static_cast<uint32_t>(bit_pos);
         if (is_x || is_z) {
           out_xz |= mask;
-          if (is_x) {
+          if (is_z) {
             out_val |= mask;
           }
         } else if (nibble & (1u << b)) {
@@ -4835,9 +4900,9 @@ bool ParseMemValue(const std::string& token_in, bool is_hex, uint32_t width,
         continue;
       } else if (c == 'x' || c == 'X') {
         out_xz |= mask;
-        out_val |= mask;
       } else if (c == 'z' || c == 'Z') {
         out_xz |= mask;
+        out_val |= mask;
       } else {
         return false;
       }
@@ -5090,7 +5155,7 @@ std::string FormatMemWords(const std::vector<uint64_t>& val_words,
       if (!bit_xz) {
         out.push_back(bit_val ? '1' : '0');
       } else {
-        out.push_back(bit_val ? 'x' : 'z');
+        out.push_back(bit_val ? 'z' : 'x');
       }
     }
     return out;
@@ -5119,7 +5184,7 @@ std::string FormatMemWords(const std::vector<uint64_t>& val_words,
       }
     }
     if (four_state && nibble_xz != 0u) {
-      if (nibble_xz == nibble_mask && nibble_val == 0u) {
+      if (nibble_xz == nibble_mask && nibble_val == nibble_mask) {
         out.push_back('z');
       } else {
         out.push_back('x');
@@ -5149,7 +5214,7 @@ std::string FormatMemWord(uint64_t val, uint64_t xz, uint32_t width,
       if (!has_xz) {
         out.push_back((val & mask) ? '1' : '0');
       } else {
-        out.push_back((val & mask) ? 'x' : 'z');
+        out.push_back((val & mask) ? 'z' : 'x');
       }
     }
     return out;
@@ -5178,7 +5243,7 @@ std::string FormatMemWord(uint64_t val, uint64_t xz, uint32_t width,
       }
     }
     if (four_state && nibble_xz != 0u) {
-      if (nibble_xz == nibble_mask && nibble_val == 0u) {
+      if (nibble_xz == nibble_mask && nibble_val == nibble_mask) {
         out.push_back('z');
       } else {
         out.push_back('x');

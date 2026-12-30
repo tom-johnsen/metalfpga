@@ -124,4 +124,8 @@ bool BuildSchedulerVmLayoutFromModuleWithDiag(
  */
 std::vector<std::string> CollectLateNets(const Module& module);
 
+/// True when the design writes a waveform file. Every wire is stored then, also
+/// those that no process reads; generator and host have to agree on that.
+bool DumpsWaves(const Module& module);
+
 }  // namespace gpga

@@ -55,7 +55,7 @@ for src in "$DIR"/t_*.v; do
   for mode in "${MODES[@]}"; do
     if [[ "$only4" != 0 && "$mode" != *4state* ]]; then continue; fi
     # shellcheck disable=SC2086
-    timeout 120 "$CLI" "$src" --top "$t" $mode --run $plusargs 2>&1 \
+    timeout 120 "$CLI" "$src" --top "$t" $mode --run --vcd-dir "$WORK" $plusargs 2>&1 \
       | grep -E "^(${tags}) " > "$WORK/$t.got"
     known="$(known_issue "$t" "$mode")"
     label="[${mode:-2-state}]"
