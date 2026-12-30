@@ -6537,6 +6537,18 @@ bool InlineModule(const Program& program, const Module& module,
     }
     return ident;
   };
+  auto clone_delay = [&](const DriveDelay& delay, DriveDelay* cloned) -> bool {
+    for (auto part : {&DriveDelay::rise, &DriveDelay::fall, &DriveDelay::off}) {
+      if (delay.*part) {
+        cloned->*part = CloneExprWithParams(*(delay.*part), rename, params,
+                                            &module, diagnostics, nullptr);
+        if (!(cloned->*part)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
 
   auto lookup_type = [&](const std::string& ident) -> NetType {
     for (const auto& net : module.nets) {
@@ -6639,6 +6651,9 @@ bool InlineModule(const Program& program, const Module& module,
                       out, net_names, flat_to_hier, diagnostics)) {
         return false;
       }
+      if (net.delay && !clone_delay(net.delay, &out->nets.back().delay)) {
+        return false;
+      }
     }
     out->events.clear();
     for (const auto& event_decl : module.events) {
@@ -6711,6 +6726,9 @@ bool InlineModule(const Program& program, const Module& module,
                       flat_to_hier, diagnostics)) {
         return false;
       }
+      if (net.delay && !clone_delay(net.delay, &out->nets.back().delay)) {
+        return false;
+      }
     }
     for (const auto& event_decl : module.events) {
       EventDecl flat_event;
@@ -6760,6 +6778,9 @@ bool InlineModule(const Program& program, const Module& module,
     flattened.is_implicit = assign.is_implicit;
     flattened.is_derived = assign.is_derived;
     flattened.origin_depth = origin_depth;
+    if (!clone_delay(assign.delay, &flattened.delay)) {
+      return false;
+    }
     if (assign.rhs) {
       flattened.rhs =
           CloneExprWithParams(*assign.rhs, rename, params, &module,
@@ -7546,6 +7567,268 @@ bool InlineModule(const Program& program, const Module& module,
   return true;
 }
 
+/// Is there a driver at all? Null: always. Else an expression that is 0 where
+/// the value is z.
+std::unique_ptr<Expr> DrivenExpr(const Expr& expr) {
+  switch (expr.kind) {
+    case ExprKind::kNumber: {
+      const int width = expr.has_width && expr.number_width > 0
+                            ? std::min(expr.number_width, 64)
+                            : 32;
+      if (expr.z_bits != 0u &&
+          (expr.z_bits & MaskForWidth64(width)) == MaskForWidth64(width)) {
+        return MakeNumberExprWidth(0u, 1);
+      }
+      return nullptr;
+    }
+    case ExprKind::kConcat: {
+      for (const auto& element : expr.elements) {
+        auto driven = DrivenExpr(*element);
+        if (!driven || driven->kind != ExprKind::kNumber) {
+          return nullptr;
+        }
+      }
+      return MakeNumberExprWidth(0u, 1);
+    }
+    case ExprKind::kUnary:
+      return expr.unary_op == 'K' && expr.operand ? DrivenExpr(*expr.operand)
+                                                  : nullptr;
+    case ExprKind::kTernary: {
+      auto then_driven = DrivenExpr(*expr.then_expr);
+      auto else_driven = DrivenExpr(*expr.else_expr);
+      if (!then_driven && !else_driven) {
+        return nullptr;
+      }
+      auto one = [] { return MakeNumberExprWidth(1u, 1); };
+      return MakeTernaryExpr(gpga::CloneExpr(*expr.condition),
+                             then_driven ? std::move(then_driven) : one(),
+                             else_driven ? std::move(else_driven) : one());
+    }
+    default:
+      return nullptr;
+  }
+}
+
+/// Gates, nets and assigns with a delay become a process: it waits for a new
+/// value, hands it over after the delay, and takes back the one that is still on
+/// its way (inertial delay). The driver itself then follows a register.
+class DelayLowering {
+ public:
+  explicit DelayLowering(Module* flat) : flat_(flat) {
+    for (const auto& net : flat->nets) {
+      widths_[net.name] = net.width;
+      if (net.delay) {
+        net_delays_[net.name] = net.delay;
+      }
+    }
+    for (const auto& port : flat->ports) {
+      widths_[port.name] = port.width;
+    }
+  }
+
+  void Run() {
+    const size_t count = flat_->assigns.size();
+    for (size_t i = 0; i < count; ++i) {
+      DriveDelay delay = flat_->assigns[i].delay;
+      flat_->assigns[i].delay = DriveDelay{};
+      auto net_delay = net_delays_.find(flat_->assigns[i].lhs);
+      if (net_delay != net_delays_.end()) {
+        delay = Sum(delay, net_delay->second);
+      }
+      if (delay && flat_->assigns[i].rhs) {
+        Lower(i, delay);
+      }
+    }
+    for (auto& assign : assigns_) {
+      flat_->assigns.push_back(std::move(assign));
+    }
+    for (auto& net : nets_) {
+      flat_->nets.push_back(std::move(net));
+    }
+  }
+
+ private:
+  using ExprPtr = std::unique_ptr<Expr>;
+
+  static DriveDelay Sum(const DriveDelay& a, const DriveDelay& b) {
+    if (!a || !b) {
+      return a ? a : b;
+    }
+    auto pick = [](const DriveDelay& d, int which) -> const Expr& {
+      if (which == 1 && d.fall) {
+        return *d.fall;
+      }
+      if (which == 2 && d.off) {
+        return *d.off;
+      }
+      return *d.rise;
+    };
+    DriveDelay out;
+    auto add = [&](int which) {
+      return std::shared_ptr<Expr>(
+          MakeBinaryExpr('+', gpga::CloneExpr(pick(a, which)),
+                         gpga::CloneExpr(pick(b, which))));
+    };
+    out.rise = add(0);
+    if (a.fall || b.fall) {
+      out.fall = add(1);
+    }
+    if (a.off || b.off) {
+      out.off = add(2);
+    }
+    return out;
+  }
+
+  static ExprPtr Smaller(const Expr& a, const Expr& b) {
+    return MakeTernaryExpr(
+        MakeBinaryExpr('<', gpga::CloneExpr(a), gpga::CloneExpr(b)),
+        gpga::CloneExpr(a), gpga::CloneExpr(b));
+  }
+
+  static ExprPtr Is(const std::string& name, uint64_t value, int width) {
+    return MakeBinaryExpr('C', MakeIdentifierExpr(name),
+                          MakeNumberExprWidth(value, width));
+  }
+
+  std::string AddNet(const std::string& name, NetType type, int width) {
+    Net net;
+    net.name = name;
+    net.type = type;
+    net.width = width;
+    nets_.push_back(std::move(net));
+    return name;
+  }
+
+  void AddAssign(const std::string& lhs, ExprPtr rhs) {
+    Assign assign;
+    assign.lhs = lhs;
+    assign.rhs = std::move(rhs);
+    assign.is_implicit = true;
+    assigns_.push_back(std::move(assign));
+  }
+
+  /// How long the value that waits in `in` takes.
+  static ExprPtr Choose(const DriveDelay& delay, const std::string& in,
+                        int width, const std::string& driven) {
+    const Expr& rise = *delay.rise;
+    const Expr& fall = delay.fall ? *delay.fall : rise;
+    ExprPtr least = delay.fall ? Smaller(rise, fall) : gpga::CloneExpr(rise);
+    if (delay.off) {
+      ExprPtr both = std::move(least);
+      least = Smaller(*both, *delay.off);
+    }
+    ExprPtr out;
+    if (!delay.fall) {
+      out = gpga::CloneExpr(rise);
+    } else if (width == 1) {
+      out = MakeTernaryExpr(
+          Is(in, 1u, 1), gpga::CloneExpr(rise),
+          MakeTernaryExpr(Is(in, 0u, 1), gpga::CloneExpr(fall),
+                          gpga::CloneExpr(*least)));
+    } else {
+      out = MakeTernaryExpr(Is(in, 0u, width), gpga::CloneExpr(fall),
+                            gpga::CloneExpr(rise));
+    }
+    if (!driven.empty() && delay.fall) {
+      out = MakeTernaryExpr(
+          Is(driven, 0u, 1),
+          delay.off ? gpga::CloneExpr(*delay.off) : std::move(least),
+          std::move(out));
+    }
+    return out;
+  }
+
+  void Lower(size_t index, const DriveDelay& delay) {
+    Assign& assign = flat_->assigns[index];
+    const int width = assign.lhs_has_range
+                          ? std::abs(assign.lhs_msb - assign.lhs_lsb) + 1
+                          : widths_[assign.lhs];
+    if (width <= 0) {
+      return;
+    }
+    const std::string base = "__gpga_delay" + std::to_string(index);
+    const std::string in = AddNet(base + "_in", NetType::kWire, width);
+    // The queue of delayed values holds 64 bits each: wide ones go in pieces.
+    std::vector<std::pair<std::string, std::string>> parts;
+    ExprPtr late;
+    if (width <= 64) {
+      parts.emplace_back(in, AddNet(base, NetType::kReg, width));
+      late = MakeIdentifierExpr(base);
+    } else {
+      late = std::make_unique<Expr>();
+      late->kind = ExprKind::kConcat;
+      for (int lo = ((width - 1) / 64) * 64; lo >= 0; lo -= 64) {
+        const int hi = std::min(lo + 63, width - 1);
+        const std::string piece = base + "_" + std::to_string(lo);
+        AddNet(piece + "_in", NetType::kWire, hi - lo + 1);
+        AddNet(piece, NetType::kReg, hi - lo + 1);
+        auto bits = std::make_unique<Expr>();
+        bits->kind = ExprKind::kSelect;
+        bits->base = MakeIdentifierExpr(in);
+        bits->has_range = true;
+        bits->msb = hi;
+        bits->lsb = lo;
+        bits->msb_expr = MakeNumberExpr(static_cast<uint64_t>(hi));
+        bits->lsb_expr = MakeNumberExpr(static_cast<uint64_t>(lo));
+        AddAssign(piece + "_in", std::move(bits));
+        parts.emplace_back(piece + "_in", piece);
+        late->elements.push_back(MakeIdentifierExpr(piece));
+      }
+    }
+    std::string driven_in;
+    if (ExprPtr driven = DrivenExpr(*assign.rhs)) {
+      driven_in = AddNet(base + "_on_in", NetType::kWire, 1);
+      const std::string driven_late = AddNet(base + "_on", NetType::kReg, 1);
+      AddAssign(driven_in, std::move(driven));
+      parts.emplace_back(driven_in, driven_late);
+      auto bit = MakeNumberExprWidth(0u, 1);
+      bit->z_bits = 1u;
+      bit->has_base = true;
+      auto nothing = std::make_unique<Expr>();
+      nothing->kind = ExprKind::kConcat;
+      nothing->repeat = width;
+      nothing->elements.push_back(std::move(bit));
+      late = MakeTernaryExpr(MakeIdentifierExpr(driven_late), std::move(late),
+                             std::move(nothing));
+    }
+    AddAssign(in, std::move(assign.rhs));
+    assign.rhs = std::move(late);
+
+    Statement forever;
+    forever.kind = StatementKind::kForever;
+    Statement wait;
+    wait.kind = StatementKind::kEventControl;
+    for (const auto& part : parts) {
+      Statement hand_over;
+      hand_over.kind = StatementKind::kAssign;
+      hand_over.assign.lhs = part.second;
+      hand_over.assign.rhs = MakeIdentifierExpr(part.first);
+      hand_over.assign.delay = Choose(delay, in, width, driven_in);
+      hand_over.assign.nonblocking = true;
+      hand_over.assign.is_inertial = true;
+      forever.forever_body.push_back(std::move(hand_over));
+      if (parts.size() == 1) {
+        wait.event_expr = MakeIdentifierExpr(part.first);
+      } else {
+        EventItem item;
+        item.expr = MakeIdentifierExpr(part.first);
+        wait.event_items.push_back(std::move(item));
+      }
+    }
+    forever.forever_body.push_back(std::move(wait));
+    AlwaysBlock process;
+    process.edge = EdgeKind::kInitial;
+    process.statements.push_back(std::move(forever));
+    flat_->always_blocks.push_back(std::move(process));
+  }
+
+  Module* flat_;
+  std::unordered_map<std::string, int> widths_;
+  std::unordered_map<std::string, DriveDelay> net_delays_;
+  std::vector<Assign> assigns_;
+  std::vector<Net> nets_;
+};
+
 /// Gives every operator the width and sign that its context asks for (IEEE
 /// 1364-2005, 5.4 and 5.5). The generators work an operator out at the width of
 /// its widest operand; where the target of an assignment, the other side of a
@@ -8148,6 +8431,8 @@ bool Elaborate(const Program& program, const std::string& top_name,
                     enable_4state, nullptr)) {
     return false;
   }
+
+  DelayLowering(&flat).Run();
 
   if (!ValidateSwitches(flat, diagnostics)) {
     return false;

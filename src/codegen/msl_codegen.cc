@@ -139,6 +139,7 @@ SequentialAssign CloneSequentialAssign(const SequentialAssign& assign) {
   if (assign.delay) {
     out.delay = CloneExpr(*assign.delay);
   }
+  out.is_inertial = assign.is_inertial;
   return out;
 }
 
@@ -3748,6 +3749,26 @@ SystemTaskInfo BuildSystemTaskInfo(const Module& module) {
     info.strobe_ids[info.strobe_stmts[i]] = static_cast<uint32_t>(i);
   }
   return info;
+}
+
+/// How many values of one delayed assignment can be on their way at once: one
+/// for every time unit of the delay; of an inertial one only the last. A delay
+/// that is known at run time only, or takes ages, gets what memory allows.
+size_t DelayedValuesInFlight(const SequentialAssign& assign) {
+  constexpr size_t kUnknown = size_t{1} << 12;
+  constexpr size_t kMost = size_t{1} << 20;
+  if (assign.is_inertial) {
+    return 2;
+  }
+  const std::unordered_map<std::string, int64_t> no_params;
+  FourStateValue delay;
+  if (!assign.delay ||
+      !EvalConstExpr4State(*assign.delay, no_params, &delay, nullptr) ||
+      delay.HasXorZ()) {
+    return kUnknown;
+  }
+  return static_cast<size_t>(
+             std::min<uint64_t>(delay.value_bits, kMost - 4u)) + 4u;
 }
 
 // A process runs in steps, and only between steps can time pass. A branch or a
@@ -11561,7 +11582,7 @@ static bool BuildSchedulerVmLayoutFromModuleImpl(
       info.nonblocking = stmt.assign.nonblocking;
       auto show_it = specify_delay_showcancelled.find(&stmt);
       bool specify_delay = (show_it != specify_delay_showcancelled.end());
-      info.inertial = specify_delay;
+      info.inertial = specify_delay || stmt.assign.is_inertial;
       info.showcancelled = specify_delay && show_it->second;
       auto pulse_it = specify_delay_pulse.find(&stmt);
       if (pulse_it != specify_delay_pulse.end()) {
@@ -20338,7 +20359,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             info.nonblocking = stmt.assign.nonblocking;
             auto show_it = specify_delay_showcancelled.find(&stmt);
             bool specify_delay = (show_it != specify_delay_showcancelled.end());
-            info.inertial = specify_delay;
+            info.inertial = specify_delay || stmt.assign.is_inertial;
             info.showcancelled = specify_delay && show_it->second;
             auto pulse_it = specify_delay_pulse.find(&stmt);
             if (pulse_it != specify_delay_pulse.end()) {
@@ -20384,7 +20405,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 static_cast<uint32_t>(delay_assigns.size());
             delay_assigns.push_back(info);
             if (info.nonblocking) {
-              delayed_nba_count += 1;
+              delayed_nba_count += DelayedValuesInFlight(stmt.assign);
             }
           }
           if (stmt.kind == StatementKind::kIf) {
@@ -20739,7 +20760,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         const bool has_delayed_assigns = !delay_assigns.empty();
         const bool has_delayed_nba = delayed_nba_count > 0;
         size_t delayed_nba_capacity =
-            has_delayed_nba ? std::max<size_t>(1, delayed_nba_count * 4) : 0;
+            delayed_nba_count;
         const bool has_events = !module.events.empty();
         const bool has_edges = edge_item_count > 0;
         const bool has_edge_star = edge_star_count > 0;
@@ -24582,7 +24603,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 << "] ^ " << prefix << "_val" << i << ") | (sched_monitor_xz["
                 << prefix << "_slot" << i << "] ^ " << prefix << "_xz" << i
                 << ")) & " << mask_literal << ") != 0ul) {\n";
-            out << pad << "  " << changed << " = true;\n";
+            // The time is printed, but its passing is no change.
+            if (val_expr.find("__gpga_time") == std::string::npos) {
+              out << pad << "  " << changed << " = true;\n";
+            }
             out << pad << "}\n";
             out << pad << "sched_monitor_val[" << prefix << "_slot" << i
                 << "] = " << prefix << "_val" << i << ";\n";
@@ -26088,7 +26112,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                     out << "                    }\n";
                   }
                   out << "                    if (__gpga_dnba_count >= GPGA_SCHED_MAX_DNBA) {\n";
-                  out << "                      sched_error[gid] = 1u;\n";
+                  out << "                      sched_error[gid] = 3u;\n";
                   out << "                    } else {\n";
                   out << "                      uint __gpga_dnba_slot = __gpga_dnba_base + __gpga_dnba_count;\n";
                   out << "                      sched_dnba_count[gid] = __gpga_dnba_count + 1u;\n";
@@ -33574,7 +33598,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << "          }\n";
           out << "        }\n";
           out << "        if (__gpga_dnba_count >= GPGA_SCHED_MAX_DNBA) {\n";
-          out << "          sched_error[gid] = 1u;\n";
+          out << "          sched_error[gid] = 3u;\n";
           out << "        } else {\n";
           out << "          uint __gpga_dnba_slot = __gpga_dnba_base + __gpga_dnba_count;\n";
           out << "          sched_dnba_count[gid] = __gpga_dnba_count + 1u;\n";
@@ -37466,7 +37490,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           info.nonblocking = stmt.assign.nonblocking;
         auto show_it = specify_delay_showcancelled.find(&stmt);
         bool specify_delay = (show_it != specify_delay_showcancelled.end());
-        info.inertial = specify_delay;
+        info.inertial = specify_delay || stmt.assign.is_inertial;
         info.showcancelled = specify_delay && show_it->second;
         auto pulse_it = specify_delay_pulse.find(&stmt);
         if (pulse_it != specify_delay_pulse.end()) {
@@ -37512,7 +37536,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
               static_cast<uint32_t>(delay_assigns.size());
           delay_assigns.push_back(info);
           if (info.nonblocking) {
-            delayed_nba_count += 1;
+            delayed_nba_count += DelayedValuesInFlight(stmt.assign);
           }
         }
         if (stmt.kind == StatementKind::kIf) {
@@ -37852,7 +37876,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       const size_t showcancelled_args = has_showcancelled ? 4u : 0u;
       const bool has_delayed_nba = delayed_nba_count > 0;
       size_t delayed_nba_capacity =
-          has_delayed_nba ? std::max<size_t>(1, delayed_nba_count * 4) : 0;
+          delayed_nba_count;
       const bool has_events = !module.events.empty();
       const bool has_edges = edge_item_count > 0;
       const bool has_edge_star = edge_star_count > 0;
@@ -41541,7 +41565,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           out << pad << "if (((sched_monitor_val[" << prefix << "_slot" << i
               << "] ^ " << prefix << "_val" << i << ") & " << mask_literal
               << ") != 0ul) {\n";
-          out << pad << "  " << changed << " = true;\n";
+          // The time is printed, but its passing is no change.
+          if (val_expr.find("__gpga_time") == std::string::npos) {
+            out << pad << "  " << changed << " = true;\n";
+          }
           out << pad << "}\n";
           out << pad << "sched_monitor_val[" << prefix << "_slot" << i
               << "] = " << prefix << "_val" << i << ";\n";
@@ -42875,7 +42902,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                   out << "                    }\n";
                 }
                 out << "                    if (__gpga_dnba_count >= GPGA_SCHED_MAX_DNBA) {\n";
-                out << "                      sched_error[gid] = 1u;\n";
+                out << "                      sched_error[gid] = 3u;\n";
                 out << "                    } else {\n";
                 out << "                      uint __gpga_dnba_slot = __gpga_dnba_base + __gpga_dnba_count;\n";
                 out << "                      sched_dnba_count[gid] = __gpga_dnba_count + 1u;\n";
@@ -49761,7 +49788,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "          }\n";
       out << "        }\n";
       out << "        if (__gpga_dnba_count >= GPGA_SCHED_MAX_DNBA) {\n";
-      out << "          sched_error[gid] = 1u;\n";
+      out << "          sched_error[gid] = 3u;\n";
       out << "        } else {\n";
       out << "          uint __gpga_dnba_slot = __gpga_dnba_base + __gpga_dnba_count;\n";
       out << "          sched_dnba_count[gid] = __gpga_dnba_count + 1u;\n";

@@ -1074,7 +1074,15 @@ Elaboration issues a warning. The loop itself is simulated: a net that is read
 before it is written in the pass (`CollectLateNets()`) keeps its value in a
 buffer, and the pass over the assigns repeats until those nets stand still. So
 gates with feedback hold their state (latches, Muller C-elements). A loop that
-never settles (`assign a = ~a;`) ends the run with an error. Delays on assigns and gates are not simulated.
+never settles (`assign a = ~a;`) ends the run with an error.
+
+**Delays** (`nand #(2, 3) g(...)`, `assign #4 y = ...`, `wire #1 n;`):
+
+Elaboration (`DelayLowering`) turns each delayed driver into a process: it waits
+for a new value, hands it over after the delay, and takes back a value that is
+still on its way (inertial delay, so pulses shorter than the delay vanish). Rise,
+fall and turn-off delays count; of min:typ:max the typical one does. Times are
+plain numbers: `` `timescale `` does not scale them.
 
 **Widths and signs:**
 

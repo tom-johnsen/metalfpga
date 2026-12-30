@@ -1094,9 +1094,11 @@ class Parser {
     std::shared_ptr<Expr> msb_expr;
     std::shared_ptr<Expr> lsb_expr;
     std::vector<ArrayDim> array_dims;
+    DriveDelay delay;
   };
 
   struct GenerateAssign {
+    DriveDelay delay;
     std::string lhs;
     bool lhs_has_range = false;
     bool lhs_is_range = false;
@@ -1111,6 +1113,7 @@ class Parser {
   };
 
   struct GateAssign {
+    DriveDelay delay;
     std::string lhs;
     std::vector<std::unique_ptr<Expr>> lhs_indices;
     bool lhs_has_range = false;
@@ -1624,6 +1627,7 @@ class Parser {
           assign.strength0 = gate_assign.strength0;
           assign.strength1 = gate_assign.strength1;
           assign.has_strength = gate_assign.has_strength;
+          assign.delay = gate_assign.delay;
           assign.is_implicit = true;
           module.assigns.push_back(std::move(assign));
         }
@@ -2681,10 +2685,9 @@ class Parser {
     if (!ParseDriveStrengthIfPresent(&strength0, &strength1, &has_strength)) {
       return false;
     }
-    if (MatchSymbol("#")) {
-      if (!SkipDelayControl()) {
-        return false;
-      }
+    DriveDelay delay;
+    if (MatchSymbol("#") && !ParseDriveDelay(&delay)) {
+      return false;
     }
     auto emit_instance = [&](const std::vector<std::unique_ptr<Expr>>& ports,
                              bool has_array, int array_msb,
@@ -2785,6 +2788,7 @@ class Parser {
           assign.strength0 = strength0;
           assign.strength1 = strength1;
           assign.has_strength = has_strength;
+          assign.delay = delay;
           for (const auto& idx : out_info.indices) {
             assign.lhs_indices.push_back(CloneExprSimple(*idx));
           }
@@ -6183,12 +6187,9 @@ class Parser {
       ErrorHere("net type requires --4state");
       return false;
     }
-    bool saw_delay = false;
-    if (MatchSymbol("#")) {
-      if (!SkipDelayControl()) {
-        return false;
-      }
-      saw_delay = true;
+    DriveDelay delay;
+    if (MatchSymbol("#") && !ParseDriveDelay(&delay)) {
+      return false;
     }
     int width = 1;
     std::shared_ptr<Expr> range_msb;
@@ -6211,14 +6212,13 @@ class Parser {
       packed_array_dims.push_back(ArrayDim{array_size, array_msb, array_lsb});
     }
     if (MatchSymbol("#")) {
-      if (saw_delay) {
+      if (delay) {
         ErrorHere("duplicate net delay");
         return false;
       }
-      if (!SkipDelayControl()) {
+      if (!ParseDriveDelay(&delay)) {
         return false;
       }
-      saw_delay = true;
     }
     while (true) {
       std::string name;
@@ -6249,9 +6249,13 @@ class Parser {
       }
       AddOrUpdateNet(module, name, net_type, width, is_signed, range_msb,
                      range_lsb, array_dims, false, charge);
+      if (!init) {
+        SetNetDelay(module, name, net_type, delay);
+      }
       AddImplicitNetDriver(module, name, net_type);
       if (init) {
         Assign assign;
+        assign.delay = delay;
         assign.lhs = name;
         assign.rhs = std::move(init);
         assign.is_implicit = true;
@@ -7545,6 +7549,53 @@ class Parser {
     return true;
   }
 
+  /// One delay value, or min:typ:max of which the typical one counts.
+  std::shared_ptr<Expr> ParseMinTypMax() {
+    std::shared_ptr<Expr> value = ParseExpr();
+    if (value && MatchSymbol(":")) {
+      value = ParseExpr();
+      if (!value || !MatchSymbol(":") || !ParseExpr()) {
+        return nullptr;
+      }
+    }
+    return value;
+  }
+
+  /// After '#': the delay of a gate, a net or an assignment.
+  bool ParseDriveDelay(DriveDelay* out) {
+    if (!MatchSymbol("(")) {
+      if (Peek().kind == TokenKind::kIdentifier) {
+        out->rise = MakeIdentifierExpr(Peek().text);
+        Advance();
+      } else if (Peek().kind == TokenKind::kNumber && Peek(1).text != "'" &&
+                 Peek().text.find_first_not_of("0123456789_") ==
+                     std::string::npos) {
+        // Not as an expression: a net's range may follow, "#1 [3:0] w".
+        out->rise = MakeNumberExpr(std::strtoull(
+            StripUnderscores(Peek().text).c_str(), nullptr, 10));
+        Advance();
+      } else {
+        out->rise = ParseExpr();
+      }
+    } else {
+      out->rise = ParseMinTypMax();
+      if (out->rise && MatchSymbol(",")) {
+        out->fall = ParseMinTypMax();
+        if (out->fall && MatchSymbol(",")) {
+          out->off = ParseMinTypMax();
+        }
+      }
+      if (!MatchSymbol(")")) {
+        out->rise = nullptr;
+      }
+    }
+    if (!out->rise) {
+      ErrorHere("expected delay value after '#'");
+      return false;
+    }
+    return true;
+  }
+
   bool SkipDelayControl() {
     if (MatchSymbol("(")) {
       int depth = 1;
@@ -7583,29 +7634,15 @@ class Parser {
   }
 
   std::unique_ptr<Expr> ParseDelayControlExpr() {
-    if (Peek().kind == TokenKind::kSymbol && Peek().text == "(") {
-      if (!SkipDelayControl()) {
+    if (MatchSymbol("(")) {
+      std::shared_ptr<Expr> value = ParseMinTypMax();
+      if (!value || !MatchSymbol(")")) {
+        ErrorHere("expected delay value after '#('");
         return nullptr;
       }
-      return MakeNumberExpr(0u);
+      return CloneExprSimple(*value);
     }
-    auto expr = ParseExpr();
-    if (!expr) {
-      return nullptr;
-    }
-    if (Peek().kind == TokenKind::kSymbol &&
-        (Peek().text == ":" || Peek().text == ",")) {
-      while (Peek().kind == TokenKind::kSymbol &&
-             (Peek().text == ":" || Peek().text == ",")) {
-        Advance();
-        auto extra = ParseExpr();
-        if (!extra) {
-          return nullptr;
-        }
-      }
-      return MakeNumberExpr(0u);
-    }
-    return expr;
+    return ParseExpr();
   }
 
   std::unique_ptr<Expr> MakeNumberExpr(uint64_t value) {
@@ -7668,6 +7705,35 @@ class Parser {
       }
     }
     return -1;
+  }
+
+  template <typename Renames, typename Consts>
+  DriveDelay CloneDelayGenerate(const DriveDelay& delay, const Renames& renames,
+                                const Consts& consts) {
+    DriveDelay out;
+    if (delay.rise) {
+      out.rise = CloneExprGenerate(*delay.rise, renames, consts);
+    }
+    if (delay.fall) {
+      out.fall = CloneExprGenerate(*delay.fall, renames, consts);
+    }
+    if (delay.off) {
+      out.off = CloneExprGenerate(*delay.off, renames, consts);
+    }
+    return out;
+  }
+
+  /// The third delay of a trireg is its decay, which is handled elsewhere.
+  void SetNetDelay(Module* module, const std::string& name, NetType type,
+                   const DriveDelay& delay) {
+    if (!delay || type == NetType::kTrireg) {
+      return;
+    }
+    for (auto& net : module->nets) {
+      if (net.name == name) {
+        net.delay = delay;
+      }
+    }
   }
 
   std::unique_ptr<Expr> CloneExprGenerate(
@@ -7800,12 +7866,9 @@ class Parser {
       ErrorHere("net type requires --4state");
       return false;
     }
-    bool saw_delay = false;
-    if (MatchSymbol("#")) {
-      if (!SkipDelayControl()) {
-        return false;
-      }
-      saw_delay = true;
+    DriveDelay delay;
+    if (MatchSymbol("#") && !ParseDriveDelay(&delay)) {
+      return false;
     }
     int width = 1;
     std::shared_ptr<Expr> range_msb;
@@ -7814,14 +7877,13 @@ class Parser {
       return false;
     }
     if (MatchSymbol("#")) {
-      if (saw_delay) {
+      if (delay) {
         ErrorHere("duplicate net delay");
         return false;
       }
-      if (!SkipDelayControl()) {
+      if (!ParseDriveDelay(&delay)) {
         return false;
       }
-      saw_delay = true;
     }
     if (MatchSymbol("#")) {
       if (!SkipDelayControl()) {
@@ -7858,6 +7920,7 @@ class Parser {
       decl.width = width;
       decl.is_signed = is_signed;
       decl.charge = charge;
+      decl.delay = delay;
       decl.msb_expr = range_msb;
       decl.lsb_expr = range_lsb;
       decl.array_dims = array_dims;
@@ -7881,10 +7944,9 @@ class Parser {
     if (!ParseDriveStrength(&strength0, &strength1, &has_strength)) {
       return false;
     }
-    if (MatchSymbol("#")) {
-      if (!SkipDelayControl()) {
-        return false;
-      }
+    DriveDelay delay;
+    if (MatchSymbol("#") && !ParseDriveDelay(&delay)) {
+      return false;
     }
     std::string lhs;
     if (!ConsumeHierIdentifier(&lhs)) {
@@ -7897,6 +7959,7 @@ class Parser {
     assign.strength0 = strength0;
     assign.strength1 = strength1;
     assign.has_strength = has_strength;
+    assign.delay = delay;
     if (MatchSymbol("[")) {
       std::unique_ptr<Expr> msb_expr = ParseExpr();
       if (!msb_expr) {
@@ -8835,6 +8898,8 @@ class Parser {
           AddOrUpdateNet(module, name, decl.type, decl.width, decl.is_signed,
                          decl.msb_expr, decl.lsb_expr, decl.array_dims, false,
                          decl.charge);
+          SetNetDelay(module, name, decl.type,
+                      CloneDelayGenerate(decl.delay, ctx.renames, ctx.consts));
           AddImplicitNetDriver(module, name, decl.type);
           break;
         }
@@ -8845,6 +8910,8 @@ class Parser {
           assign.strength0 = gen_assign.strength0;
           assign.strength1 = gen_assign.strength1;
           assign.has_strength = gen_assign.has_strength;
+          assign.delay = CloneDelayGenerate(gen_assign.delay, ctx.renames,
+                                            ctx.consts);
           assign.is_implicit = gen_assign.is_implicit;
           if (generate_assign_emitted_.insert(gen_assign.id).second) {
             assign.is_derived = false;
@@ -9713,6 +9780,7 @@ class Parser {
         assign.strength0 = gate_assign.strength0;
         assign.strength1 = gate_assign.strength1;
         assign.has_strength = gate_assign.has_strength;
+        assign.delay = gate_assign.delay;
         GenerateItem item;
         item.kind = GenerateItem::Kind::kAssign;
         item.assign = std::move(assign);
@@ -9878,10 +9946,9 @@ class Parser {
     if (!ParseDriveStrength(&strength0, &strength1, &has_strength)) {
       return false;
     }
-    if (MatchSymbol("#")) {
-      if (!SkipDelayControl()) {
-        return false;
-      }
+    DriveDelay delay;
+    if (MatchSymbol("#") && !ParseDriveDelay(&delay)) {
+      return false;
     }
     bool is_first_assign = true;
     while (true) {
@@ -9905,6 +9972,7 @@ class Parser {
         assign.strength0 = strength0;
         assign.strength1 = strength1;
         assign.has_strength = has_strength;
+        assign.delay = delay;
         if (MatchSymbol("[")) {
           std::unique_ptr<Expr> msb_expr = ParseExpr();
           if (!msb_expr) {
@@ -10006,6 +10074,7 @@ class Parser {
           part_assign.strength0 = strength0;
           part_assign.strength1 = strength1;
           part_assign.has_strength = has_strength;
+          part_assign.delay = delay;
           part_assign.lhs_has_range = lv.has_range;
           part_assign.lhs_msb = lv.msb;
           part_assign.lhs_lsb = lv.lsb;

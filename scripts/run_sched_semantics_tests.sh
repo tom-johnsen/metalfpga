@@ -10,6 +10,8 @@
 # failures; known open issues are reported as XFAIL (and XPASS once fixed).
 # A test may name command-line plusargs for both simulators in a header line:
 #   // plusargs: +foo +n=5
+# A test with x or z literals or tristate gates runs in the 4-state modes only:
+#   // modes: 4state
 set -u
 
 CLI="${1:-build/metalfpga_cli}"
@@ -49,7 +51,9 @@ for src in "$DIR"/t_*.v; do
     | grep -v -E '\$finish called|^WARNING|^VCD info' > "$WORK/$t.want"
   # Keep only metalfpga lines whose first word is one the golden output uses.
   tags="$(awk '{print $1}' "$WORK/$t.want" | sort -u | paste -sd'|' -)"
+  only4="$(grep -c '^// modes: 4state' "$src")"
   for mode in "${MODES[@]}"; do
+    if [[ "$only4" != 0 && "$mode" != *4state* ]]; then continue; fi
     # shellcheck disable=SC2086
     timeout 120 "$CLI" "$src" --top "$t" $mode --run $plusargs 2>&1 \
       | grep -E "^(${tags}) " > "$WORK/$t.got"

@@ -8250,8 +8250,11 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
                      std::to_string(sched_error_code) +
                      "); rerun with --run-verbose for details";
             if (sched_error_code == 2u) {
-              *error = "a loop of gates without delay never settles (delays "
-                       "on assigns and gates are not simulated)";
+              *error = "a loop of gates without delay never settles";
+            }
+            if (sched_error_code == 3u) {
+              *error = "too many delayed values on their way at once: more "
+                       "than one for each time unit of the delay";
             }
             if (service_overflow_seen) {
               *error += " (service record buffer overflowed: rerun with a "

@@ -103,6 +103,14 @@ struct ArrayDim {
 };
 
 /// Net declaration.
+/// Delay of a gate, a net or a continuous assignment.
+struct DriveDelay {
+  std::shared_ptr<Expr> rise; ///< To 1, or the only one given.
+  std::shared_ptr<Expr> fall; ///< To 0.
+  std::shared_ptr<Expr> off;  ///< To z.
+  explicit operator bool() const { return rise != nullptr; }
+};
+
 struct Net {
   NetType type = NetType::kWire; ///< Net kind.
   std::string name; ///< Net name.
@@ -114,6 +122,7 @@ struct Net {
   std::shared_ptr<Expr> lsb_expr; ///< LSB expression for parametric width.
   int array_size = 0; ///< Simple array size (if present).
   std::vector<ArrayDim> array_dims; ///< Additional array dimensions.
+  DriveDelay delay; ///< Delay from any driver to the net.
 };
 
 /// Expression node kind.
@@ -231,6 +240,7 @@ struct Assign {
   bool is_implicit = false; ///< True for implicit assignments.
   bool is_derived = false; ///< True when derived from higher-level forms.
   int origin_depth = 0; ///< Depth of origin for derived assigns.
+  DriveDelay delay; ///< Delay; elaboration turns it into a process.
 };
 
 /// Procedural assignment description.
@@ -249,6 +259,7 @@ struct SequentialAssign {
   std::unique_ptr<Expr> rhs; ///< Right-hand expression.
   std::unique_ptr<Expr> delay; ///< Optional delay expression.
   bool nonblocking = true; ///< True for nonblocking assignment.
+  bool is_inertial = false; ///< A new value cancels the one on its way.
   bool is_loop_exit = false; ///< Value of a loop variable after unrolling.
 };
 
