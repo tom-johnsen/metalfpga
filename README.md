@@ -7,12 +7,25 @@ can emit Metal kernels and host-side scaffolding for execution.
 ## Status
 
 - Frontend: Verilog-2005 parsing and elaboration complete; golden tests pass.
-- Backend/runtime: functional for a subset; not yet a full simulator.
-- VCD dumping works, including real signals.
-- Ongoing work: scheduling semantics, timing, and system task behavior.
+- Testbenches run on the GPU: processes, events, delays, forks, tasks, arrays,
+  files and VCD output, in 2-state or 4-state (`--4state`).
+- Gate level: delays of gates, nets and assigns (rise, fall and turn-off, with
+  pulses shorter than the delay vanishing), and loops of gates that hold their
+  state, such as latches and Muller C-elements. So clockless designs run too.
+- Expression widths and signs follow IEEE 1364-2005; values may be wider than
+  64 bits.
+- 56 regression tests are compared line by line with Icarus Verilog, in up to
+  four modes each: `scripts/run_sched_semantics_tests.sh`.
 
-This project is best used today for frontend validation and targeted runtime
-experiments. Full testbench execution is still in progress.
+Known gaps:
+
+- Large designs are slow: PicoRV32 compiles and runs, but only at a few hertz
+  (January 2026, not measured since).
+- A blocking `{a, b} = {b, a}` does not swap.
+- `` `timescale `` does not scale times, and fractional delays (`#2.5`) do not
+  compile yet.
+- `z` prints as `x`.
+- `$monitor` prints at once instead of at the end of the time step.
 
 ## Components
 
@@ -27,6 +40,9 @@ experiments. Full testbench execution is still in progress.
 
 - macOS with Apple GPU and Metal support
 - CMake + C++17 toolchain
+- `git submodule update --init` (or clone with `--recursive`)
+- Optional: Icarus Verilog for the regression tests, MPFR and pkg-config for
+  `metalfpga_mpfr_verify` (`brew install icarus-verilog mpfr pkg-config`)
 
 ## Build
 
@@ -46,8 +62,11 @@ Binaries:
 - `./build/metalfpga_cli` - main CLI
 - `./build/metalfpga_smoke` - quick sanity test
 - `./build/metalfpga_crlibm_compare` - real math accuracy tester
+- `./build/metalfpga_mpfr_verify` - referee for its disagreements (needs MPFR)
 
 ## Run
+
+Designs run from the repository root, where the Metal headers are found.
 
 ```sh
 # Check syntax and elaborate design
@@ -65,7 +84,7 @@ Binaries:
 # Emit host runtime stub
 ./build/metalfpga_cli path/to/design.v --emit-host output.mm
 
-# Run on GPU (runtime support is partial)
+# Run on GPU
 ./build/metalfpga_cli path/to/design.v --run
 
 # Enable 4-state logic (X/Z support)
@@ -87,7 +106,9 @@ Binaries:
 - `--strict-1364` - stricter IEEE-1364 parsing and semantics checks.
 - `--sdf PATH` - load SDF and match timing checks.
 - `--version` - print version and exit.
-- `--run` - execute on GPU (runtime support is partial).
+- `--run` - execute on GPU.
+- `--sched-vm` - run processes in the scheduler VM instead of generated code.
+- `--fallback-diag` - tell which processes the VM leaves to generated code.
 - `--count N` - number of kernel instances.
 - `--service-capacity N` - service record buffer capacity.
 - `--max-steps N` - max scheduler steps per dispatch.
@@ -110,6 +131,9 @@ CRlibm on the CPU. Results are written to `artifacts/real_ulp/<tag>` by default.
 - `--seed N` - RNG seed.
 - `--out-dir PATH` - output directory for summary and artifacts.
 - `--trace` - emit per-vector `results.csv`.
+
+The GPU itself is compared with `metalfpga_cli --crlibm-compare FUNCS --mode
+MODE`, and timed with `--metal-throughput FUNCS`.
 
 See `docs/CRLIBM_ULP_COMPARE.md` for methodology and artifact layout.
 
