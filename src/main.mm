@@ -3590,6 +3590,9 @@ PackedStateLayout BuildPackedStateLayout(const gpga::Module& module,
       CollectReadSignals(stmt, &scheduled_reads);
     }
   }
+  const std::vector<std::string> late_nets =
+      gpga::CollectLateNets(module);
+  scheduled_reads.insert(late_nets.begin(), late_nets.end());
   std::unordered_set<std::string> port_names;
   port_names.reserve(module.ports.size());
   for (const auto& port : module.ports) {
@@ -8246,6 +8249,10 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
             *error = "simulation aborted by a scheduler error (sched_error=" +
                      std::to_string(sched_error_code) +
                      "); rerun with --run-verbose for details";
+            if (sched_error_code == 2u) {
+              *error = "a loop of gates without delay never settles (delays "
+                       "on assigns and gates are not simulated)";
+            }
             if (service_overflow_seen) {
               *error += " (service record buffer overflowed: rerun with a "
                         "larger --service-capacity)";

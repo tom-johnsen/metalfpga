@@ -47,4 +47,12 @@ bool Elaborate(const Program& program, const std::string& top_name,
                ElaboratedDesign* out_design, Diagnostics* diagnostics,
                bool enable_4state = false, bool verbose_warnings = false);
 
+/**
+ * @brief Who reads what among the continuous assigns, bit ranges considered.
+ *
+ * @param flat Flattened module.
+ * @return For each assign the indices of the assigns that read its target.
+ */
+std::vector<std::vector<size_t>> AssignReaders(const Module& flat);
+
 }  // namespace gpga

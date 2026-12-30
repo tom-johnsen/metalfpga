@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/elaboration.hh"
 #include "core/scheduler_vm.hh"
 #include "utils/msl_naming.hh"
 
@@ -1770,6 +1771,25 @@ std::string NbaElemChangedExpr(
   }
   for (const auto& plane : planes) {
     add("(" + plane.first + " ^ " + plane.second + ")");
+  }
+  return "((" + acc + ") != 0u)";
+}
+
+/// True (in MSL) when a kept value differs; of two unknown bits only that.
+std::string LateNetChangedExpr(const std::string& val,
+                               const std::string& kept_val,
+                               const std::string& xz,
+                               const std::string& kept_xz, int width) {
+  std::string acc;
+  const int words = width > 64 ? (width + 63) / 64 : 1;
+  for (int k = 0; k < words; ++k) {
+    const std::string w = width > 64 ? ".w[" + std::to_string(k) + "]" : "";
+    std::string term = "(" + val + w + " ^ " + kept_val + w + ")";
+    if (!xz.empty()) {
+      term = "((" + term + " & ~(" + xz + w + " & " + kept_xz + w + ")) | (" +
+             xz + w + " ^ " + kept_xz + w + "))";
+    }
+    acc += (acc.empty() ? "" : " | ") + term;
   }
   return "((" + acc + ") != 0u)";
 }
@@ -6264,6 +6284,50 @@ std::string EmitRangeSelectUpdate(const std::string& base_expr,
 
 }  // namespace
 
+std::vector<std::string> CollectLateNets(const Module& module) {
+  // Where in the pass each assign computes, and where its target gets the
+  // value. Several drivers of a net (or of its bits) are resolved at the last
+  // of them; a lone part of a vector comes after all whole nets.
+  const size_t count = module.assigns.size();
+  std::unordered_map<std::string, size_t> drivers;
+  for (const auto& assign : module.assigns) {
+    drivers[assign.lhs] += 1;
+  }
+  auto resolved = [&](const Assign& assign) {
+    return drivers[assign.lhs] > 1 ||
+           IsTriregNet(SignalNetType(module, assign.lhs));
+  };
+  std::vector<size_t> reads_at(count, count);
+  std::unordered_map<std::string, size_t> written_at;
+  size_t position = 0;
+  for (size_t index : OrderAssigns(module)) {
+    const Assign& assign = module.assigns[index];
+    if (!assign.lhs_has_range || resolved(assign)) {
+      reads_at[index] = position;
+    }
+    size_t& written = written_at[assign.lhs];
+    written = std::max(written, reads_at[index]);
+    ++position;
+  }
+  std::unordered_set<std::string> late;
+  const std::vector<std::vector<size_t>> readers = AssignReaders(module);
+  for (size_t i = 0; i < count; ++i) {
+    const std::string& name = module.assigns[i].lhs;
+    if (late.count(name) > 0 || IsArrayNet(module, name, nullptr, nullptr)) {
+      continue;
+    }
+    for (size_t reader : readers[i]) {
+      if (written_at[name] >= reads_at[reader]) {
+        late.insert(name);
+        break;
+      }
+    }
+  }
+  std::vector<std::string> names(late.begin(), late.end());
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 namespace {
 
 struct SchedulerVmProcDef {
@@ -7349,6 +7413,9 @@ void BuildSchedulerVmSignalLayout(
       CollectReadSignals(stmt, &scheduled_reads);
     }
   }
+  const std::vector<std::string> late_nets =
+      CollectLateNets(module);
+  scheduled_reads.insert(late_nets.begin(), late_nets.end());
   std::unordered_set<std::string> port_names;
   port_names.reserve(module.ports.size());
   for (const auto& port : module.ports) {
@@ -12984,6 +13051,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         CollectReadSignals(stmt, &scheduled_reads);
       }
     }
+    const std::vector<std::string> late_nets =
+        CollectLateNets(module);
+    scheduled_reads.insert(late_nets.begin(), late_nets.end());
     std::unordered_set<std::string> port_names;
     port_names.reserve(module.ports.size());
     for (const auto& port : module.ports) {
@@ -16698,7 +16768,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "  // Unmapped resolved assign: " << name << "\n";
       }
     };
-    auto emit_continuous_assigns =
+    auto emit_assign_pass =
         [&](const std::unordered_set<std::string>& locals_ctx,
             const std::unordered_set<std::string>& regs_ctx,
             std::unordered_set<std::string>* declared_ctx) {
@@ -16998,7 +17068,70 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             assign_cache.blocked.insert(entry.first);
           }
         };
-    emit_continuous_assigns(locals, regs, &declared);
+    // One pass is enough unless a net is read before it is written: then the
+    // passes go on until those nets stand still. A state that comes back after
+    // more than one pass never will (Brent's search for a cycle).
+    auto emit_continuous_assigns =
+        [&](const std::unordered_set<std::string>& locals_ctx,
+            const std::unordered_set<std::string>& regs_ctx,
+            std::unordered_set<std::string>* declared_ctx,
+            bool in_scheduler) {
+          std::vector<std::string> kept;
+          for (const auto& name : late_nets) {
+            if (IsOutputPort(module, name) || regs_ctx.count(name) > 0) {
+              kept.push_back(name);
+            }
+          }
+          if (kept.empty()) {
+            emit_assign_pass(locals_ctx, regs_ctx, declared_ctx);
+            return;
+          }
+          for (const auto& name : switch_nets) {
+            int width = SignalWidth(module, name);
+            ensure_drive_declared(name, width, drive_init_for(name, width));
+          }
+          out << "  {\n";
+          std::string differs;
+          for (size_t i = 0; i < kept.size(); ++i) {
+            const std::string& name = kept[i];
+            const int width = SignalWidth(module, name);
+            const std::string type = TypeForWidth(width);
+            const std::string was = "__gpga_late_" + std::to_string(i);
+            out << "  " << type << " " << was << "_val = " << val_name(name)
+                << "[gid];\n";
+            out << "  " << type << " " << was << "_xz = " << xz_name(name)
+                << "[gid];\n";
+            differs += (differs.empty() ? "" : " ||\n        ") +
+                       LateNetChangedExpr(val_name(name) + "[gid]", was + "_val",
+                                          xz_name(name) + "[gid]", was + "_xz", width);
+          }
+          out << "  uint __gpga_late_span = 1u;\n";
+          out << "  uint __gpga_late_passes = 0u;\n";
+          out << "  while (true) {\n";
+          emit_assign_pass(locals_ctx, regs_ctx, declared_ctx);
+          out << "    __gpga_late_passes += 1u;\n";
+          out << "    if (!(" << differs << ")) {\n";
+          if (in_scheduler) {
+            out << "      if (__gpga_late_passes != 1u) {\n";
+            out << "        sched_error[gid] = 2u;\n";
+            out << "      }\n";
+          }
+          out << "      break;\n";
+          out << "    }\n";
+          out << "    if (__gpga_late_passes == __gpga_late_span) {\n";
+          for (size_t i = 0; i < kept.size(); ++i) {
+            const std::string& name = kept[i];
+            const std::string was = "__gpga_late_" + std::to_string(i);
+            out << "      " << was << "_val = " << val_name(name) << "[gid];\n";
+            out << "      " << was << "_xz = " << xz_name(name) << "[gid];\n";
+          }
+          out << "      __gpga_late_span <<= 1u;\n";
+          out << "      __gpga_late_passes = 0u;\n";
+          out << "    }\n";
+          out << "  }\n";
+          out << "  }\n";
+        };
+    emit_continuous_assigns(locals, regs, &declared, false);
 
     for (const auto& name : switch_nets) {
       if (drive_declared.count(name) > 0) {
@@ -17688,7 +17821,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << pad << "  " << type << " " << xz_name(name) << " = " << mask
             << ";\n";
       }
-      emit_continuous_assigns(locals, regs, &comb_declared);
+      emit_continuous_assigns(locals, regs, &comb_declared, true);
 
       for (const auto& name : switch_nets) {
         if (drive_declared.count(name) > 0) {
@@ -18063,7 +18196,12 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         init_declared.insert(net.name);
       }
 
-      emit_continuous_assigns(init_locals, init_regs, &init_declared);
+      for (const auto& name : late_nets) {
+        std::string mask = mask_literal(SignalWidth(module, name));
+        out << "  " << val_name(name) << "[gid] = " << mask << ";\n";
+        out << "  " << xz_name(name) << "[gid] = " << mask << ";\n";
+      }
+      emit_continuous_assigns(init_locals, init_regs, &init_declared, false);
 
       std::function<void(const Statement&, int, ExprCache*)> emit_init_stmt;
       std::function<void(const std::vector<Statement>&, int, ExprCache*)>
@@ -22045,6 +22183,11 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
         out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
         out << "    sched_error[gid] = 0u;\n";
+        for (const auto& name : late_nets) {
+          std::string mask = mask_literal(SignalWidth(module, name));
+          out << "    " << val_name(name) << "[gid] = " << mask << ";\n";
+          out << "    " << xz_name(name) << "[gid] = " << mask << ";\n";
+        }
         for (const auto& __bm_entry : sched_nba_bitmap_arrays) {
           const std::string n_s = std::to_string(__bm_entry.second) + "u";
           out << "    {\n";
@@ -33858,6 +34001,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       CollectReadSignals(stmt, &scheduled_reads);
     }
   }
+  const std::vector<std::string> late_nets =
+      CollectLateNets(module);
+  scheduled_reads.insert(late_nets.begin(), late_nets.end());
   std::unordered_set<std::string> port_names;
   port_names.reserve(module.ports.size());
   for (const auto& port : module.ports) {
@@ -34674,7 +34820,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
     }
   };
 
-  auto emit_continuous_assigns =
+  auto emit_assign_pass =
       [&](const std::unordered_set<std::string>& locals_ctx,
           const std::unordered_set<std::string>& regs_ctx,
           std::unordered_set<std::string>* declared_ctx) {
@@ -34843,7 +34989,68 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
         }
       };
 
-  emit_continuous_assigns(locals, regs, &declared);
+  // One pass is enough unless a net is read before it is written: then the
+  // passes go on until those nets stand still. A state that comes back after
+  // more than one pass never will (Brent's search for a cycle).
+  auto emit_continuous_assigns =
+      [&](const std::unordered_set<std::string>& locals_ctx,
+          const std::unordered_set<std::string>& regs_ctx,
+          std::unordered_set<std::string>* declared_ctx,
+          bool in_scheduler) {
+        std::vector<std::string> kept;
+        for (const auto& name : late_nets) {
+          if (IsOutputPort(module, name) || regs_ctx.count(name) > 0) {
+            kept.push_back(name);
+          }
+        }
+        if (kept.empty()) {
+          emit_assign_pass(locals_ctx, regs_ctx, declared_ctx);
+          return;
+        }
+        for (const auto& name : switch_nets) {
+          int width = SignalWidth(module, name);
+          ensure_drive_declared(name, width, drive_init_for(name, width));
+        }
+        out << "  {\n";
+        std::string differs;
+        for (size_t i = 0; i < kept.size(); ++i) {
+          const std::string& name = kept[i];
+          const int width = SignalWidth(module, name);
+          const std::string type = TypeForWidth(width);
+          const std::string was = "__gpga_late_" + std::to_string(i);
+          out << "  " << type << " " << was << "_val = " << MslName(name)
+              << "[gid];\n";
+          differs += (differs.empty() ? "" : " ||\n        ") +
+                     LateNetChangedExpr(MslName(name) + "[gid]", was + "_val",
+                                        "", "", width);
+        }
+        out << "  uint __gpga_late_span = 1u;\n";
+        out << "  uint __gpga_late_passes = 0u;\n";
+        out << "  while (true) {\n";
+        emit_assign_pass(locals_ctx, regs_ctx, declared_ctx);
+        out << "    __gpga_late_passes += 1u;\n";
+        out << "    if (!(" << differs << ")) {\n";
+        if (in_scheduler) {
+          out << "      if (__gpga_late_passes != 1u) {\n";
+          out << "        sched_error[gid] = 2u;\n";
+          out << "      }\n";
+        }
+        out << "      break;\n";
+        out << "    }\n";
+        out << "    if (__gpga_late_passes == __gpga_late_span) {\n";
+        for (size_t i = 0; i < kept.size(); ++i) {
+          const std::string& name = kept[i];
+          const std::string was = "__gpga_late_" + std::to_string(i);
+          out << "      " << was << "_val = " << MslName(name) << "[gid];\n";
+        }
+        out << "      __gpga_late_span <<= 1u;\n";
+        out << "      __gpga_late_passes = 0u;\n";
+        out << "    }\n";
+        out << "  }\n";
+        out << "  }\n";
+      };
+
+  emit_continuous_assigns(locals, regs, &declared, false);
 
   for (const auto& name : switch_nets) {
     if (drive_declared.count(name) > 0) {
@@ -35209,7 +35416,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << pad << "  " << type << " " << MslName(name) << " = "
           << ZeroForWidth(width) << ";\n";
     }
-    emit_continuous_assigns(locals, regs, &comb_declared);
+    emit_continuous_assigns(locals, regs, &comb_declared, true);
 
     for (const auto& name : switch_nets) {
       if (drive_declared.count(name) > 0) {
@@ -39084,6 +39291,10 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
       out << "                                          GPGA_SCHED_FLAG_EXEC_READY))\n";
       out << "        | GPGA_SCHED_FLAG_INITIALIZED | GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
       out << "    sched_error[gid] = 0u;\n";
+      for (const auto& name : late_nets) {
+        out << "    " << MslName(name) << "[gid] = "
+            << ZeroForWidth(SignalWidth(module, name)) << ";\n";
+      }
       for (const auto& __bm_entry : sched_nba_bitmap_arrays) {
         const std::string n_s = std::to_string(__bm_entry.second) + "u";
         out << "    {\n";

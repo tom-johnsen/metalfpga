@@ -113,4 +113,15 @@ bool BuildSchedulerVmLayoutFromModuleWithDiag(
     SchedulerVmFallbackDiagnostics* diag,
     std::vector<std::string>* extra_signal_names = nullptr);
 
+/**
+ * @brief Nets that a pass over the continuous assigns reads before it writes
+ * them: every loop of gates has at least one, and so has a vector whose bits
+ * are assigned out of order. They keep their value from pass to pass, so they
+ * need storage, and the pass is repeated until they stand still.
+ *
+ * @param module Flattened module.
+ * @return Their names, sorted.
+ */
+std::vector<std::string> CollectLateNets(const Module& module);
+
 }  // namespace gpga

@@ -5708,12 +5708,10 @@ bool ValidateSwitches(const Module& flat, Diagnostics* diagnostics) {
   return true;
 }
 
-bool ValidateCombinationalAcyclic(const Module& flat,
-                                  Diagnostics* diagnostics) {
+}  // namespace
+
+std::vector<std::vector<size_t>> AssignReaders(const Module& flat) {
   const size_t count = flat.assigns.size();
-  if (count == 0) {
-    return true;
-  }
   struct AssignInfo {
     size_t index = 0;
     bool has_range = false;
@@ -5734,7 +5732,6 @@ bool ValidateCombinationalAcyclic(const Module& flat,
     lhs_map[assign.lhs].push_back(info);
   }
 
-  std::vector<int> indegree(count, 0);
   std::vector<std::vector<size_t>> edges(count);
   ParamBindings empty_params;
   for (size_t i = 0; i < count; ++i) {
@@ -5760,8 +5757,25 @@ bool ValidateCombinationalAcyclic(const Module& flat,
           continue;
         }
         edges[driver.index].push_back(i);
-        indegree[i]++;
       }
+    }
+  }
+  return edges;
+}
+
+namespace {
+
+bool ValidateCombinationalAcyclic(const Module& flat,
+                                  Diagnostics* diagnostics) {
+  const size_t count = flat.assigns.size();
+  if (count == 0) {
+    return true;
+  }
+  const std::vector<std::vector<size_t>> edges = AssignReaders(flat);
+  std::vector<int> indegree(count, 0);
+  for (const auto& readers : edges) {
+    for (size_t reader : readers) {
+      indegree[reader]++;
     }
   }
 

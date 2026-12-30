@@ -1067,10 +1067,15 @@ uint e = d - 1;
 If a cycle is detected:
 ```verilog
 assign a = b;
-assign b = a;  // ERROR: combinational loop
+assign b = a;  // combinational loop
 ```
 
-The codegen issues a warning and breaks the cycle arbitrarily.
+Elaboration issues a warning. The loop itself is simulated: a net that is read
+before it is written in the pass (`CollectLateNets()`) keeps its value in a
+buffer, and the pass over the assigns repeats until those nets stand still. So
+gates with feedback hold their state (latches, Muller C-elements). A loop that
+never settles (`assign a = ~a;`) ends the run with an error. Delays on assigns
+and gates are not simulated.
 
 #### 3. Always Block Translation
 
