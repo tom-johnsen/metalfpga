@@ -4203,6 +4203,9 @@ std::string EmitRealValueExpr(const Expr& expr, const Module& module,
     }
     return "gpga_double_from_u32((uint)(" + raw + "))";
   };
+  if (!ExprIsRealValue(expr, module)) {
+    return emit_int_as_real(expr);
+  }
 
   switch (expr.kind) {
     case ExprKind::kIdentifier: {
@@ -14377,7 +14380,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
           if (name == "log10" || name == "ln" || name == "exp" ||
               name == "sqrt" || name == "floor" || name == "ceil" ||
               name == "sin" || name == "cos" || name == "tan" ||
-              name == "asin" || name == "acos" || name == "atan") {
+              name == "asin" || name == "acos" || name == "atan" ||
+              name == "sinh" || name == "cosh" || name == "tanh" ||
+              name == "asinh" || name == "acosh" || name == "atanh") {
             std::string arg =
                 (!expr.call_args.empty() && expr.call_args.front())
                     ? emit_real_value4(*expr.call_args.front())
@@ -14418,8 +14423,9 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
             if (name == "atan") {
               return "gpga_double_atan(" + arg + ")";
             }
+            return "gpga_double_" + name + "(" + arg + ")";
           }
-          if (name == "pow") {
+          if (name == "pow" || name == "atan2" || name == "hypot") {
             std::string lhs =
                 (expr.call_args.size() > 0 && expr.call_args[0])
                     ? emit_real_value4(*expr.call_args[0])
@@ -14428,7 +14434,7 @@ std::string EmitMSLStub(const Module& module, const MslEmitOptions& options) {
                 (expr.call_args.size() > 1 && expr.call_args[1])
                     ? emit_real_value4(*expr.call_args[1])
                     : "gpga_bits_to_real(0ul)";
-            return "gpga_double_pow(" + lhs + ", " + rhs + ")";
+            return "gpga_double_" + name + "(" + lhs + ", " + rhs + ")";
           }
           return "gpga_bits_to_real(0ul)";
         }

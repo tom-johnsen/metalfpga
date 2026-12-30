@@ -654,7 +654,15 @@ bool ExprUsesRealConst(const Expr& expr, const ParamBindings& params) {
              expr.ident == "$ceil" || expr.ident == "$sin" ||
              expr.ident == "$cos" || expr.ident == "$tan" ||
              expr.ident == "$asin" || expr.ident == "$acos" ||
-             expr.ident == "$atan";
+             expr.ident == "$atan" ||
+             expr.ident == "$atan2" ||
+             expr.ident == "$hypot" ||
+             expr.ident == "$sinh" ||
+             expr.ident == "$cosh" ||
+             expr.ident == "$tanh" ||
+             expr.ident == "$asinh" ||
+             expr.ident == "$acosh" ||
+             expr.ident == "$atanh";
     case ExprKind::kString:
     case ExprKind::kSelect:
     case ExprKind::kIndex:
@@ -887,7 +895,13 @@ bool EvalConstExprRealValue(const Expr& expr, const ParamBindings& params,
           expr.ident == "$floor" || expr.ident == "$ceil" ||
           expr.ident == "$sin" || expr.ident == "$cos" ||
           expr.ident == "$tan" || expr.ident == "$asin" ||
-          expr.ident == "$acos" || expr.ident == "$atan") {
+          expr.ident == "$acos" || expr.ident == "$atan" ||
+          expr.ident == "$sinh" ||
+          expr.ident == "$cosh" ||
+          expr.ident == "$tanh" ||
+          expr.ident == "$asinh" ||
+          expr.ident == "$acosh" ||
+          expr.ident == "$atanh") {
         double value = 0.0;
         if (!expr.call_args.empty() && expr.call_args.front()) {
           if (!EvalConstExprRealValue(*expr.call_args.front(), params, module,
@@ -919,12 +933,25 @@ bool EvalConstExprRealValue(const Expr& expr, const ParamBindings& params,
           *out_value = std::acos(value);
         } else if (expr.ident == "$atan") {
           *out_value = std::atan(value);
+        } else if (expr.ident == "$sinh") {
+          *out_value = std::sinh(value);
+        } else if (expr.ident == "$cosh") {
+          *out_value = std::cosh(value);
+        } else if (expr.ident == "$tanh") {
+          *out_value = std::tanh(value);
+        } else if (expr.ident == "$asinh") {
+          *out_value = std::asinh(value);
+        } else if (expr.ident == "$acosh") {
+          *out_value = std::acosh(value);
+        } else if (expr.ident == "$atanh") {
+          *out_value = std::atanh(value);
         } else {
           *out_value = 0.0;
         }
         return true;
       }
-      if (expr.ident == "$pow") {
+      if (expr.ident == "$pow" || expr.ident == "$atan2" ||
+          expr.ident == "$hypot") {
         double base = 0.0;
         double exponent = 0.0;
         if (expr.call_args.size() > 0 && expr.call_args[0]) {
@@ -939,7 +966,9 @@ bool EvalConstExprRealValue(const Expr& expr, const ParamBindings& params,
             return false;
           }
         }
-        *out_value = std::pow(base, exponent);
+        *out_value = expr.ident == "$atan2"   ? std::atan2(base, exponent)
+                     : expr.ident == "$hypot" ? std::hypot(base, exponent)
+                                              : std::pow(base, exponent);
         return true;
       }
       diagnostics->Add(Severity::kError,
@@ -2525,7 +2554,15 @@ std::unique_ptr<Expr> LowerSystemFunctionCall(
       expr.ident == "$floor" || expr.ident == "$ceil" ||
       expr.ident == "$sin" || expr.ident == "$cos" ||
       expr.ident == "$tan" || expr.ident == "$asin" ||
-      expr.ident == "$acos" || expr.ident == "$atan") {
+      expr.ident == "$acos" || expr.ident == "$atan" ||
+      expr.ident == "$atan2" ||
+      expr.ident == "$hypot" ||
+      expr.ident == "$sinh" ||
+      expr.ident == "$cosh" ||
+      expr.ident == "$tanh" ||
+      expr.ident == "$asinh" ||
+      expr.ident == "$acosh" ||
+      expr.ident == "$atanh") {
     auto call = std::make_unique<Expr>();
     call->kind = ExprKind::kCall;
     call->ident = expr.ident;
@@ -7988,7 +8025,11 @@ class ContextSizer {
           assign.lhs_has_range
               ? std::abs(assign.lhs_msb - assign.lhs_lsb) + 1
               : Find(assign.lhs).width;
-      Size(&assign.rhs, Find(assign.lhs).is_real ? 0 : width);
+      if (Find(assign.lhs).is_real) {
+        AsReal(&assign.rhs);
+      } else {
+        Size(&assign.rhs, width);
+      }
     }
     for (auto& sw : module_->switches) {
       Size(&sw.control, 0);
@@ -8177,6 +8218,9 @@ class ContextSizer {
         return expr.then_expr && expr.else_expr && Signed(*expr.then_expr) &&
                Signed(*expr.else_expr);
       case ExprKind::kCall: {
+        if (expr.ident == "$rtoi" || expr.ident == "$random") {
+          return true;
+        }
         const Function* func = FindFunction(*module_, expr.ident);
         return func && func->is_signed;
       }
@@ -8304,6 +8348,10 @@ class ContextSizer {
     }
     if (Real(**expr)) {
       Inside(expr);
+      if (width > 0) {
+        Round(expr);
+        ToInteger(expr, width);
+      }
       return;
     }
     if (!TakesContext(**expr)) {
@@ -8311,6 +8359,80 @@ class ContextSizer {
       return;
     }
     Push(expr, std::max(Width(**expr), width), Signed(**expr));
+  }
+
+  /// Real to integer: the nearest one, halves away from zero. The generators
+  /// cut off, so just less than a half is added first.
+  static void Round(std::unique_ptr<Expr>* expr) {
+    Expr& value = **expr;
+    double half = std::nextafter(0.5, 0.0);
+    if (value.kind == ExprKind::kNumber) {
+      double number = 0.0;
+      std::memcpy(&number, &value.value_bits, sizeof(number));
+      number = std::trunc(number < 0.0 ? number - half : number + half);
+      std::memcpy(&value.value_bits, &number, sizeof(number));
+      return;
+    }
+    auto real = [](double number) {
+      auto literal = std::make_unique<Expr>();
+      literal->kind = ExprKind::kNumber;
+      literal->is_real_literal = true;
+      std::memcpy(&literal->value_bits, &number, sizeof(number));
+      literal->number = literal->value_bits;
+      return literal;
+    };
+    auto up = MakeBinaryExpr('+', gpga::CloneExpr(value), real(half));
+    auto down = MakeBinaryExpr('-', gpga::CloneExpr(value), real(half));
+    *expr = MakeTernaryExpr(MakeBinaryExpr('<', std::move(*expr), real(0.0)),
+                            std::move(down), std::move(up));
+  }
+
+  /// $rtoi gives the lower 32 bits; the upper ones are asked for on their own.
+  static void ToInteger(std::unique_ptr<Expr>* expr, int width) {
+    auto call = [](const char* name, std::unique_ptr<Expr> arg) {
+      auto out = std::make_unique<Expr>();
+      out->kind = ExprKind::kCall;
+      out->ident = name;
+      out->call_args.push_back(std::move(arg));
+      return out;
+    };
+    if (width <= 32) {
+      *expr = MakeUnaryExpr('S', call("$rtoi", std::move(*expr)));
+      return;
+    }
+    auto step = std::make_unique<Expr>();
+    step->kind = ExprKind::kNumber;
+    step->is_real_literal = true;
+    const double two_to_32 = 4294967296.0;
+    std::memcpy(&step->value_bits, &two_to_32, sizeof(two_to_32));
+    step->number = step->value_bits;
+    auto both = std::make_unique<Expr>();
+    both->kind = ExprKind::kConcat;
+    both->elements.push_back(call(
+        "$rtoi", call("$floor", MakeBinaryExpr('/', gpga::CloneExpr(**expr),
+                                               std::move(step)))));
+    both->elements.push_back(call("$rtoi", std::move(*expr)));
+    *expr = MakeUnaryExpr('S', std::move(both));
+    if (width > 64) {
+      Widen(expr, 64, width, true);
+    }
+  }
+
+  /// A value that a real operator or variable takes.
+  void AsReal(std::unique_ptr<Expr>* expr) {
+    if (!*expr) {
+      return;
+    }
+    if (Real(**expr) || !Signed(**expr)) {
+      Size(expr, 0);
+      return;
+    }
+    // With all its sign bits, so that it can be converted as it is.
+    const int width = Width(**expr) <= 32 ? 32 : 64;
+    Size(expr, width);
+    if (!(**expr).has_width || (**expr).kind != ExprKind::kNumber) {
+      *expr = MakeUnaryExpr('S', std::move(*expr));
+    }
   }
 
   void Compare(const std::vector<std::unique_ptr<Expr>*>& sides) {
@@ -8326,7 +8448,7 @@ class ContextSizer {
     }
     for (auto* side : sides) {
       if (real) {
-        Size(side, 0);
+        AsReal(side);
       } else {
         Operand(side, width, is_signed, false);
       }
@@ -8348,6 +8470,11 @@ class ContextSizer {
         Size(&node.operand, 0);
         return;
       case ExprKind::kBinary:
+        if (Real(node)) {
+          AsReal(&node.lhs);
+          AsReal(&node.rhs);
+          return;
+        }
         if (IsYesNo(node.op) && node.op != 'A' && node.op != 'O') {
           Compare({&node.lhs, &node.rhs});
           return;
@@ -8357,6 +8484,19 @@ class ContextSizer {
         return;
       case ExprKind::kTernary:
         Size(&node.condition, 0);
+        if (Real(node)) {
+          for (auto* side : {&node.then_expr, &node.else_expr}) {
+            AsReal(side);
+            if (*side && !Real(**side)) {
+              auto real = std::make_unique<Expr>();
+              real->kind = ExprKind::kCall;
+              real->ident = "$itor";
+              real->call_args.push_back(std::move(*side));
+              *side = std::move(real);
+            }
+          }
+          return;
+        }
         Size(&node.then_expr, 0);
         Size(&node.else_expr, 0);
         return;
@@ -8374,7 +8514,14 @@ class ContextSizer {
         return;
       case ExprKind::kCall:
         for (auto& arg : node.call_args) {
-          Size(&arg, 0);
+          if (Real(node) && node.ident != "$bitstoreal") {
+            AsReal(&arg);
+          } else {
+            Size(&arg, 0);
+          }
+        }
+        if (node.ident == "$rtoi") {
+          *expr = MakeUnaryExpr('S', std::move(*expr));
         }
         return;
       default:
@@ -8411,7 +8558,11 @@ class ContextSizer {
     } else if (assign->lhs_index && !target.is_array) {
       width = 1;
     }
-    Size(&assign->rhs, target.is_real ? 0 : width);
+    if (target.is_real) {
+      AsReal(&assign->rhs);
+    } else {
+      Size(&assign->rhs, width);
+    }
     Size(&assign->lhs_index, 0);
     for (auto& index : assign->lhs_indices) {
       Size(&index, 0);

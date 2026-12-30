@@ -1312,6 +1312,20 @@ bool EnsureDynamicLibrary(id<MTL4Compiler> compiler, const std::string& name,
   return true;
 }
 
+/// The real library calls itself several levels deep; Metal reserves room for
+/// one level unless told otherwise. nil when the design has no real numbers.
+MTL4PipelineStageDynamicLinkingDescriptor* RealLinking(
+    id<MTLDynamicLibrary> real_lib) {
+  if (!real_lib) {
+    return nil;
+  }
+  MTL4PipelineStageDynamicLinkingDescriptor* linking =
+      [[[MTL4PipelineStageDynamicLinkingDescriptor alloc] init] autorelease];
+  linking.maxCallStackDepth = 4;
+  linking.preloadedLibraries = @[ real_lib ];
+  return linking;
+}
+
 bool StartsWith(const std::string& value, const std::string& prefix) {
   return value.size() >= prefix.size() &&
          value.compare(0, prefix.size(), prefix) == 0;
@@ -2353,6 +2367,7 @@ bool MetalRuntime::CreateKernel(const std::string& name, MetalKernel* kernel,
     if (!pipeline) {
       err = nil;
       pipeline = [impl_->compiler newComputePipelineStateWithDescriptor:desc
+                                              dynamicLinkingDescriptor:RealLinking(impl_->real_lib)
                                                    compilerTaskOptions:nil
                                                                 error:&err];
     }
@@ -2591,6 +2606,7 @@ bool MetalRuntime::PrecompileKernels(const std::vector<std::string>& names,
     id<MTL4CompilerTask> task =
         [impl_->compiler
             newComputePipelineStateWithDescriptor:desc
+                                dynamicLinkingDescriptor:RealLinking(impl_->real_lib)
                                 compilerTaskOptions:nil
                                   completionHandler:^(id<MTLComputePipelineState> pipeline,
                                                       NSError* compile_error) {
