@@ -80,9 +80,6 @@
 #undef gpga_double_ge
 #undef gpga_double_is_zero
 
-#if 0
-#include "gpga_real_test_ops.h"
-
 gpga_double gpga_bits_to_real(ulong bits) {
   return gpga_real_impl_bits_to_real(bits);
 }
@@ -238,6 +235,9 @@ bool gpga_double_ge(gpga_double a, gpga_double b) {
 bool gpga_double_is_zero(gpga_double value) {
   return gpga_real_impl_double_is_zero(value);
 }
+
+#if 0  // only for comparing with CRLIBM; costs minutes to compile
+#include "gpga_real_test_ops.h"
 
 ulong gpga_real_test_unary(uint operation, ulong input_bits) {
   switch (operation) {
