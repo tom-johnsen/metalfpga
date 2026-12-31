@@ -655,6 +655,26 @@ float, delayed writes to memories and wide registers go in pieces of 64 bits
 (`DelayedParts`), and `ContextSizer` gives every operator its width, sign and depth. After
 that nothing may change an expression without keeping its width.
 
+### What makes the scheduler fast
+
+- `DropUnread()` (lowering.cc) keeps only what leads to something that can be seen:
+  output, files, waiting. A port and the wire at it are one signal, constant wires
+  are numbers. Not for designs that write waveforms.
+- `PlanComb()` (msl_codegen.cc) puts the combinational logic into up to 64 groups
+  in the order of what depends on what. A bit in `__gpga_stale` says that something
+  a group reads has changed: processes set it by `gpga_comb_after`, commits and the
+  groups themselves by comparing. Feedback, switches, charge, `force` and timing
+  checks: no groups, everything is worked out at every step.
+- `TightenKernel()` (kernel_text.cc) goes over the finished text: statements run on
+  without a step between them, and the plain signals of an instance and the
+  scheduler's tables live in `GpgaLocals` on the stack while the kernel runs. Arrays
+  stay in main memory. The host sees the values again after every dispatch.
+- The place of a signal is `copies * constant`; `PackedCopies()` rounds the number
+  of instances up to an even one for that, in the generator and in the host.
+
+`METALFPGA_MSL=file` runs an edited copy of what `--emit-msl` wrote: the way to try
+a faster kernel before the generator learns it.
+
 ### Key Operations
 
 #### 1. Module Instantiation Expansion

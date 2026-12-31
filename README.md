@@ -19,14 +19,14 @@ can emit Metal kernels and host-side scaffolding for execution.
 - Every instance has its own parameters down to generate blocks, widths and
   ranges; modules may instantiate themselves, tasks and functions call themselves.
 - Switches, strengths, `inout` ports, primitives with tables, path delays.
-- 207 regression tests are compared line by line with Icarus Verilog, in up to
+- 212 regression tests are compared line by line with Icarus Verilog, in up to
   four modes each: `scripts/run_sched_semantics_tests.sh`.
 
 Known gaps:
 
-- Large designs are slow: PicoRV32 runs at 260 clock cycles a second alone, and at
-  200,000 with 16,384 copies together (M1, December 2026); Icarus does 36,600.
-  Compiling takes 11 s the first time.
+- A single design is slow on a GPU: PicoRV32 runs at 2,900 clock cycles a second
+  alone, but at 2.9 million with 4,096 copies together, and over 5 million in
+  2-state mode (M1, December 2026). Icarus does 36,600 on one core.
 - The first design with `real` numbers compiles the real library, which takes
   about two minutes; after that it comes from `~/Library/Caches/metalfpga`.
 - A non-blocking write to a part of an array element, followed by a blocking

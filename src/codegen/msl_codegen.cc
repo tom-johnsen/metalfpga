@@ -23223,7 +23223,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           std::string type = TypeForWidth(net.width);
           std::string zero = literal_for_width(0, net.width);
           std::string mask = mask_literal(net.width);
-          if (sched_locals.count(net.name) > 0) {
+          const bool kept = regs.count(net.name) > 0;
+          if (sched_locals.count(net.name) > 0 && !kept) {
             if (sched_predeclared_locals.count(net.name) > 0) {
               continue;
             }
@@ -23233,7 +23234,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                 << ";\n";
             continue;
           }
-          if (!is_output_only_port(net.name) &&
+          if (!kept && !is_output_only_port(net.name) &&
               export_wire_set.count(net.name) == 0) {
             continue;
           }
@@ -28273,7 +28274,13 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         if (!nb_targets_sorted.empty()) {
           out << "      // Commit scalar NBAs: only the bits that were written,\n";
           out << "      // so blocking writes to the others survive.\n";
+          size_t committed = 0;
           for (const auto& target : nb_targets_sorted) {
+            if (committed % 32u == 0u) {
+              out << (committed == 0u ? "" : "//@end\n") << "//@part commit_"
+                  << committed / 32u << "\n";
+            }
+            ++committed;
             const std::string __nb_v = "nb_" + val_name(target) + "[gid]";
             const std::string __nb_x = "nb_" + xz_name(target) + "[gid]";
             const int __w = SignalIsReal(module, target)
@@ -28321,6 +28328,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             }
             out << "      }\n";
           }
+          out << "//@end\n";
         }
         if (!nb_array_nets.empty()) {
           out << "      // Commit array NBAs element-wise against the delta-start base:\n";
@@ -28720,6 +28728,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "      break;\n";
         out << "    }\n";
         out << "  }\n";
+        if (!comb_plan.groups.empty() && DumpsWaves(module)) {
+          // $finish came in the middle of a step; the last values are drawn too.
+          emit_sched_comb_update(2);
+        }
         out << "  if (sched_error[gid] != 0u) {\n";
         out << "    sched_status[gid] = GPGA_SCHED_STATUS_ERROR;\n";
         out << "  } else if (finished) {\n";
@@ -45428,7 +45440,13 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       if (!nb_targets_sorted.empty()) {
         out << "      // Commit scalar NBAs: only the bits that were written,\n";
         out << "      // so blocking writes to the others survive.\n";
+        size_t committed = 0;
         for (const auto& target : nb_targets_sorted) {
+          if (committed % 32u == 0u) {
+            out << (committed == 0u ? "" : "//@end\n") << "//@part commit_"
+                << committed / 32u << "\n";
+          }
+          ++committed;
           const std::string __nb = "nb_" + MslName(target) + "[gid]";
           const int __w = SignalIsReal(module, target)
                               ? 64
@@ -45469,6 +45487,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           }
           out << "      }\n";
         }
+        out << "//@end\n";
       }
       if (!nb_array_nets.empty()) {
         out << "      // Commit array NBAs element-wise against the delta-start base:\n";
@@ -45838,6 +45857,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "      break;\n";
       out << "    }\n";
       out << "  }\n";
+    if (!comb_plan.groups.empty() && DumpsWaves(module)) {
+      // $finish came in the middle of a step; the last values are drawn too.
+      emit_sched_comb_update(2);
+    }
     out << "  if (sched_error[gid] != 0u) {\n";
     out << "    sched_status[gid] = GPGA_SCHED_STATUS_ERROR;\n";
     out << "  } else if (finished) {\n";

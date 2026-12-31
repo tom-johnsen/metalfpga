@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -3432,7 +3433,8 @@ class Pruner {
           assign.lhs_has_range || !assign.lhs_elements.empty() ||
           assign.has_strength || assign.is_mos || assign.delay ||
           drivers[assign.lhs] != 1 || !IsPlain(assign.lhs) ||
-          !IsSame(assign.lhs, assign.rhs->ident)) {
+          !IsSame(assign.lhs, assign.rhs->ident) ||
+          SeesStart(assign.lhs, assign.rhs->ident)) {
         continue;
       }
       alias[assign.lhs] = assign.rhs->ident;
@@ -3477,6 +3479,106 @@ class Pruner {
                                  }),
                   assigns.end());
     RemoveNets([&](const Net& net) { return alias.count(net.name) > 0; });
+  }
+
+  /// A wire follows its source a moment later. At time 0 that decides whether a
+  /// process that waits for the wire already does so when the value comes.
+  bool SeesStart(const std::string& wire, const std::string& source) {
+    if (events_.empty()) {
+      auto note = [&](ExprPtr* slot, EventEdgeKind edge) {
+        ForEachExpr(slot, [&](ExprPtr* expr) {
+          if ((*expr)->kind == ExprKind::kIdentifier) {
+            events_[(*expr)->ident].insert(edge);
+          }
+        });
+      };
+      for (auto& block : flat_->always_blocks) {
+        if (!block.clock.empty()) {
+          events_[block.clock].insert(block.edge == EdgeKind::kPosedge
+                                          ? EventEdgeKind::kPosedge
+                                          : EventEdgeKind::kNegedge);
+        }
+        ForEachStatement(&block.statements, [&](Statement* stmt) {
+          note(&stmt->event_expr, stmt->event_edge);
+          for (auto& item : stmt->event_items) {
+            note(&item.expr, item.edge);
+          }
+        });
+        if (block.edge == EdgeKind::kInitial) {
+          AtStart(block.statements);
+        }
+      }
+      events_[""];
+    }
+    auto it = events_.find(wire);
+    if (it == events_.end()) {
+      return false;
+    }
+    if (it->second.count(EventEdgeKind::kAny) > 0) {
+      return true;
+    }
+    // x to 0 is a falling edge and x to 1 a rising one.
+    auto start = start_.find(source);
+    const int values = start == start_.end() ? 0 : start->second;
+    return (it->second.count(EventEdgeKind::kPosedge) > 0 && (values & 2)) ||
+           (it->second.count(EventEdgeKind::kNegedge) > 0 && (values & 1));
+  }
+
+  /// What a process assigns before it waits: 1 for a zero, 2 for a one, 3 for
+  /// what nobody knows. False: here it waits.
+  bool AtStart(const std::vector<Statement>& statements) {
+    for (const auto& stmt : statements) {
+      switch (stmt.kind) {
+        case StatementKind::kAssign: {
+          const bool plain = !stmt.assign.lhs_index && !stmt.assign.lhs_has_range;
+          start_[stmt.assign.lhs] |=
+              !IsKnown(stmt.assign.rhs) || !plain ? 3
+              : (stmt.assign.rhs->value_bits & 1u) != 0u ? 2
+                                                         : 1;
+          break;
+        }
+        case StatementKind::kIf:
+          if (!AtStart(stmt.then_branch) || !AtStart(stmt.else_branch)) {
+            return false;
+          }
+          break;
+        case StatementKind::kBlock:
+          if (!AtStart(stmt.block)) {
+            return false;
+          }
+          break;
+        case StatementKind::kCase:
+          for (const auto& item : stmt.case_items) {
+            AtStart(item.body);
+          }
+          AtStart(stmt.default_branch);
+          break;
+        case StatementKind::kFor:
+          AtStart(stmt.for_body);
+          break;
+        case StatementKind::kWhile:
+          AtStart(stmt.while_body);
+          break;
+        case StatementKind::kRepeat:
+          AtStart(stmt.repeat_body);
+          break;
+        case StatementKind::kFork:
+          for (const auto& branch : stmt.fork_branches) {
+            if (branch.kind == StatementKind::kBlock) {
+              AtStart(branch.block);
+            }
+          }
+          break;
+        case StatementKind::kTaskCall:
+          break;
+        case StatementKind::kForever:
+          AtStart(stmt.forever_body);
+          return false;
+        default:
+          return false;
+      }
+    }
+    return true;
   }
 
   /// A wire with nothing but one driver.
@@ -3585,13 +3687,30 @@ class Pruner {
     for (const auto& assign : flat_->assigns) {
       ++drivers[assign.lhs];
     }
+    std::unordered_set<std::string> bases;  // "irq[i]": both stay names
+    ForEachSlot(flat_, [&](ExprPtr* slot) {
+      ForEachExpr(slot, [&](ExprPtr* expr) {
+        if ((*expr)->base && (*expr)->base->kind == ExprKind::kIdentifier) {
+          bases.insert((*expr)->base->ident);
+        }
+        // An index beyond the end is x; the generators ask that at run time.
+        for (auto* part :
+             {&(*expr)->index, &(*expr)->msb_expr, &(*expr)->lsb_expr}) {
+          ForEachExpr(part, [&](ExprPtr* inner) {
+            if ((*inner)->kind == ExprKind::kIdentifier) {
+              bases.insert((*inner)->ident);
+            }
+          });
+        }
+      });
+    });
     std::unordered_map<std::string, const Expr*> values;
     for (auto& assign : flat_->assigns) {
       Fold(&assign.rhs);
       if (IsKnown(assign.rhs) && !assign.lhs_has_range &&
           assign.lhs_elements.empty() && !assign.has_strength &&
           !assign.is_mos && drivers[assign.lhs] == 1 && IsPlain(assign.lhs) &&
-          nets_.at(assign.lhs)->width <= 64) {
+          bases.count(assign.lhs) == 0 && nets_.at(assign.lhs)->width <= 64) {
         values[assign.lhs] = assign.rhs.get();
       }
     }
@@ -3796,6 +3915,8 @@ class Pruner {
   std::unordered_set<std::string> written_;  ///< By a process.
   std::unordered_map<std::string, const Net*> nets_;
   std::unordered_set<std::string> live_;
+  std::unordered_map<std::string, std::set<EventEdgeKind>> events_;
+  std::unordered_map<std::string, int> start_;
 };
 
 }  // namespace

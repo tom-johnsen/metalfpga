@@ -51,19 +51,20 @@ way. This page says what is left.
 ## Speed
 
 A single design is slow on a GPU: the strength of this program is many of them at
-once (`--count`). PicoRV32 runs at 260 clock cycles a second alone and at 200,000
-with 16,384 copies together (M1); Icarus does 36,600. The reason is the scheduler,
-not the GPU: every pass works all combinational logic out again and goes through
-every register in main memory. The same CPU as one function per clock edge, with its
-registers in local variables, reached 28,000 alone and 52 million together. Values of thousands of bits take
+once (`--count`). PicoRV32 runs at 2,900 clock cycles a second alone and at 2.9
+million with 4,096 copies together (M1, `--4state`); Icarus does 36,600 on one core.
+The same CPU as one function per clock edge, written by Verilator, reached 28,000
+alone and 52 million together, so there is more to gain. Designs with feedback,
+switches, `force` or timing checks still work out all combinational logic at every
+step. The VM (`--sched-vm`) keeps its signals in main memory and is slower.
+Apple's compiler needs half a minute for a thousand registers. Values of thousands of bits take
 Apple's compiler minutes, or make it give up.
 
 ## The Icarus test suite
 
-1,167 of the 1,395 tests that Icarus itself runs give the same output line by line
-(`--4state --sched-vm`); 863 did before. Of the others, 123 print something else
+1,171 of the 1,395 tests that Icarus itself runs give the same output line by line
+(`--4state --sched-vm`); 863 did before. Of the others, 122 print something else
 (mostly strengths, races, names of generate blocks and time formats), 88 are
-refused, and 13 do not finish in 10 seconds, most of them for their very wide
-numbers. One that used to match no longer does: Apple's compiler gives up on its
-register of 2,048 bits. Three more differ because Icarus does not follow the right
-side of an `assign` in a process.
+refused, and 14 do not finish in 10 seconds, most of them for their very wide
+numbers. Three differ because Icarus does not follow the
+right side of an `assign` in a process.
