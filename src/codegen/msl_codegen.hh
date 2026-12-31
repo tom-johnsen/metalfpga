@@ -4,6 +4,12 @@
  */
 #pragma once
 
+#include <cstdint>
+
+#include <unordered_set>
+
+#include <unordered_map>
+
 #include <string>
 #include <vector>
 
@@ -127,5 +133,38 @@ std::vector<std::string> CollectLateNets(const Module& module);
 /// True when the design writes a waveform file. Every wire is stored then, also
 /// those that no process reads; generator and host have to agree on that.
 bool DumpsWaves(const Module& module);
+
+/// The combinational logic of a design in groups that are worked out only when
+/// something they read has changed. Every net then keeps its value.
+struct CombPlan {
+  struct Group {
+    std::unordered_set<std::string> nets;    ///< Of continuous assignments.
+    std::vector<const AlwaysBlock*> blocks;  ///< always @*
+    std::vector<std::string> outputs;
+    bool repeats = false;  ///< Too many for one bit each: goes on until quiet.
+  };
+  std::vector<Group> groups;  ///< In the order of what depends on what.
+  std::unordered_map<std::string, uint64_t> readers;  ///< Bits of groups.
+
+  std::unordered_map<std::string, uint64_t> writers;  ///< Bits of groups.
+
+  uint64_t ReadersOf(const std::string& name) const {
+    auto it = readers.find(name);
+    return it == readers.end() ? 0u : it->second;
+  }
+  /// The groups to work out after somebody else has written to a signal: one
+  /// that gives it a value too has to do so again.
+  uint64_t WokenBy(const std::string& name) const {
+    auto it = writers.find(name);
+    return ReadersOf(name) | (it == writers.end() ? 0u : it->second);
+  }
+};
+
+/// No groups for designs whose nets need more: feedback, switches, charge,
+/// force, timing checks.
+CombPlan PlanComb(const Module& module);
+
+/// Every net has a place in memory, not only registers.
+bool KeepsAllNets(const Module& module);
 
 }  // namespace gpga

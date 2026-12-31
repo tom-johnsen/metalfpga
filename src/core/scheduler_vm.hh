@@ -10,6 +10,11 @@
 
 namespace gpga {
 
+/// The generated code sees an even number of instances when it looks for the
+/// place of a signal: then all of them start at 8 bytes without rounding.
+inline uint64_t PackedCopies(uint64_t count) { return (count + 1u) & ~1ull; }
+
+
 /// Scheduler VM opcode.
 enum class SchedulerVmOp : uint32_t {
   kDone = 0u,            ///< End of bytecode for a process.

@@ -21,4 +21,9 @@ struct LowerOptions {
 /// may hold anything.
 void LowerProgram(Program* program, const LowerOptions& options);
 
+/// Makes a flat module smaller without a change that anybody could see: a port
+/// and the wire at it become one signal, and what nobody reads goes, together
+/// with the logic that works it out. Not for a design that writes waveforms.
+void DropUnread(Module* flat);
+
 }  // namespace gpga

@@ -1,6 +1,8 @@
 #include "runtime/embedded_headers.hh"
 #include "runtime/metal_runtime.hh"
 
+#include "core/scheduler_vm.hh"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -4332,6 +4334,10 @@ bool BuildBufferSpecs(const ModuleInfo& module, const MetalKernel& kernel,
     return static_cast<size_t>(instance_count) *
            static_cast<size_t>(array_size);
   };
+  auto packed_elements = [&](const SignalInfo& signal) -> size_t {
+    return static_cast<size_t>(PackedCopies(instance_count)) *
+           (signal.array_size > 0 ? signal.array_size : 1u);
+  };
   auto align8 = [](size_t value) -> size_t {
     return (value + 7u) & ~static_cast<size_t>(7u);
   };
@@ -4341,7 +4347,7 @@ bool BuildBufferSpecs(const ModuleInfo& module, const MetalKernel& kernel,
   auto packed_state_bytes = [&]() -> size_t {
     size_t total = 0;
     for (const auto& signal : module.signals) {
-      size_t bytes = signal_bytes(signal) * signal_elements(signal);
+      size_t bytes = signal_bytes(signal) * packed_elements(signal);
       total = align8(total);
       total += bytes;
       if (module.four_state) {
@@ -4350,7 +4356,7 @@ bool BuildBufferSpecs(const ModuleInfo& module, const MetalKernel& kernel,
       }
       if (signal.is_trireg) {
         total = align8(total);
-        total += sizeof(uint64_t) * signal_elements(signal);
+        total += sizeof(uint64_t) * packed_elements(signal);
       }
     }
     if (total == 0) {

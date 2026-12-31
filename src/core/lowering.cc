@@ -3384,6 +3384,420 @@ class Calls {
   std::vector<AlwaysBlock> new_blocks_;
 };
 
+/// See DropUnread().
+class Pruner {
+ public:
+  explicit Pruner(Module* flat) : flat_(flat) {
+    for (const auto& port : flat->ports) {
+      ports_.insert(port.name);
+    }
+    for (const auto& net : flat->nets) {
+      nets_.emplace(net.name, &net);
+    }
+    for (auto& block : flat->always_blocks) {
+      ForEachStatement(&block.statements, [&](Statement* stmt) {
+        for (const auto* name : {&stmt->force_target, &stmt->release_target}) {
+          fixed_.insert(*name);
+        }
+        for (const auto* name :
+             {&stmt->assign.lhs, &stmt->for_init_lhs, &stmt->for_step_lhs}) {
+          written_.insert(*name);
+        }
+      });
+    }
+    for (const auto& sw : flat->switches) {
+      fixed_.insert(sw.a);
+      fixed_.insert(sw.b);
+    }
+  }
+
+  void Run() {
+    JoinAliases();
+    while (SpreadConstants()) {
+    }
+    Mark();
+    Sweep();
+  }
+
+ private:
+  /// "assign u__clk = clk;" and no other driver: u__clk is another name.
+  void JoinAliases() {
+    std::unordered_map<std::string, int> drivers;
+    for (const auto& assign : flat_->assigns) {
+      ++drivers[assign.lhs];
+    }
+    Names alias;
+    for (const auto& assign : flat_->assigns) {
+      if (!assign.rhs || assign.rhs->kind != ExprKind::kIdentifier ||
+          assign.lhs_has_range || !assign.lhs_elements.empty() ||
+          assign.has_strength || assign.is_mos || assign.delay ||
+          drivers[assign.lhs] != 1 || !IsPlain(assign.lhs) ||
+          !IsSame(assign.lhs, assign.rhs->ident)) {
+        continue;
+      }
+      alias[assign.lhs] = assign.rhs->ident;
+    }
+    // A chain ends at its first name; a circle stays as it is.
+    for (auto& entry : alias) {
+      std::string name = entry.second;
+      size_t steps = 0;
+      for (auto it = alias.find(name);
+           it != alias.end() && steps <= alias.size();
+           it = alias.find(name), ++steps) {
+        name = it->second;
+      }
+      if (steps > alias.size()) {
+        return;
+      }
+      entry.second = name;
+    }
+    if (alias.empty()) {
+      return;
+    }
+    ForEachSlot(flat_, [&](ExprPtr* slot) {
+      ForEachExpr(slot, [&](ExprPtr* expr) {
+        if ((*expr)->kind == ExprKind::kIdentifier) {
+          auto it = alias.find((*expr)->ident);
+          if (it != alias.end()) {
+            (*expr)->ident = it->second;
+          }
+        }
+      });
+    });
+    for (auto& block : flat_->always_blocks) {
+      auto it = alias.find(block.clock);
+      if (it != alias.end()) {
+        block.clock = it->second;
+      }
+    }
+    auto& assigns = flat_->assigns;
+    assigns.erase(std::remove_if(assigns.begin(), assigns.end(),
+                                 [&](const Assign& assign) {
+                                   return alias.count(assign.lhs) > 0;
+                                 }),
+                  assigns.end());
+    RemoveNets([&](const Net& net) { return alias.count(net.name) > 0; });
+  }
+
+  /// A wire with nothing but one driver.
+  bool IsPlain(const std::string& name) const {
+    auto it = nets_.find(name);
+    return it != nets_.end() && ports_.count(name) == 0 &&
+           fixed_.count(name) == 0 && written_.count(name) == 0 &&
+           it->second->type == NetType::kWire && !it->second->is_real &&
+           it->second->array_size == 0 && !it->second->delay;
+  }
+
+  bool IsSame(const std::string& wire, const std::string& source) const {
+    const Net& a = *nets_.at(wire);
+    auto it = nets_.find(source);
+    if (it != nets_.end()) {
+      const Net& b = *it->second;
+      return b.width == a.width && b.is_signed == a.is_signed && !b.is_real &&
+             b.array_size == 0 && fixed_.count(source) == 0 &&
+             b.type != NetType::kTrireg;
+    }
+    for (const auto& port : flat_->ports) {
+      if (port.name == source) {
+        return port.width == a.width && port.is_signed == a.is_signed &&
+               !port.is_real;
+      }
+    }
+    return false;
+  }
+
+  template <typename Test>
+  void RemoveNets(const Test& test) {
+    auto& nets = flat_->nets;
+    nets.erase(std::remove_if(nets.begin(), nets.end(), test), nets.end());
+    nets_.clear();
+    for (const auto& net : nets) {
+      nets_.emplace(net.name, &net);
+    }
+  }
+
+  static bool Calls(ExprPtr* slot) {
+    bool found = false;
+    ForEachExpr(slot, [&](ExprPtr* expr) {
+      found = found || (*expr)->kind == ExprKind::kCall;
+    });
+    return found;
+  }
+
+  static bool IsKnown(const ExprPtr& expr) {
+    return expr && expr->kind == ExprKind::kNumber && !expr->is_real_literal &&
+           (expr->x_bits | expr->z_bits) == 0u &&
+           (!expr->has_width || expr->number_width <= 64);
+  }
+
+  static ExprPtr Bit(bool value) {
+    ExprPtr bit = Number(value ? 1 : 0);
+    bit->number_width = 1;
+    bit->has_base = true;
+    bit->is_signed = false;
+    return bit;
+  }
+
+  /// 0 && a, 1 || a, !0: the rest is up to Apple's compiler.
+  static void Fold(ExprPtr* slot) {
+    ForEachExpr(slot, [&](ExprPtr* expr) {
+      Expr& node = **expr;
+      if (node.kind == ExprKind::kBinary && (node.op == 'A' || node.op == 'O')) {
+        const bool decides = node.op == 'O';  // 1 decides an ||, 0 an &&
+        for (const auto* side : {&node.lhs, &node.rhs}) {
+          if (IsKnown(*side) && ((*side)->value_bits != 0u) == decides) {
+            *expr = Bit(decides);
+            return;
+          }
+        }
+        if (IsKnown(node.lhs) && IsKnown(node.rhs)) {
+          *expr = Bit(!decides);
+        }
+      } else if (node.kind == ExprKind::kUnary && node.unary_op == '!' &&
+                 IsKnown(node.operand)) {
+        *expr = Bit(node.operand->value_bits == 0u);
+      }
+    });
+  }
+
+  static void FoldIfs(std::vector<Statement>* statements) {
+    std::vector<Statement> out;
+    for (auto& stmt : *statements) {
+      for (auto* body : Bodies(&stmt)) {
+        FoldIfs(body);
+      }
+      if (stmt.kind == StatementKind::kIf && IsKnown(stmt.condition)) {
+        auto& taken = stmt.condition->value_bits != 0u ? stmt.then_branch
+                                                       : stmt.else_branch;
+        for (auto& each : taken) {
+          out.push_back(std::move(each));
+        }
+        continue;
+      }
+      out.push_back(std::move(stmt));
+    }
+    *statements = std::move(out);
+  }
+
+  /// "assign irq = 0;": the number itself takes the place of the wire.
+  bool SpreadConstants() {
+    std::unordered_map<std::string, int> drivers;
+    for (const auto& assign : flat_->assigns) {
+      ++drivers[assign.lhs];
+    }
+    std::unordered_map<std::string, const Expr*> values;
+    for (auto& assign : flat_->assigns) {
+      Fold(&assign.rhs);
+      if (IsKnown(assign.rhs) && !assign.lhs_has_range &&
+          assign.lhs_elements.empty() && !assign.has_strength &&
+          !assign.is_mos && drivers[assign.lhs] == 1 && IsPlain(assign.lhs) &&
+          nets_.at(assign.lhs)->width <= 64) {
+        values[assign.lhs] = assign.rhs.get();
+      }
+    }
+    std::unordered_map<std::string, ExprPtr> numbers;
+    for (const auto& value : values) {
+      const Net& net = *nets_.at(value.first);
+      ExprPtr number = CloneExpr(*value.second);
+      const uint64_t mask =
+          net.width >= 64 ? ~0ull : (1ull << net.width) - 1u;
+      const int from = number->has_width ? number->number_width : 64;
+      if (number->is_signed && from < 64 && from < net.width &&
+          ((number->value_bits >> (from - 1)) & 1u) != 0u) {
+        number->value_bits |= ~((1ull << from) - 1u);
+      }
+      number->value_bits &= mask;
+      number->number = number->value_bits;
+      number->number_width = net.width;
+      number->has_width = true;
+      number->has_base = true;
+      number->is_unsized = false;
+      number->is_signed = net.is_signed;
+      numbers[value.first] = std::move(number);
+    }
+    ForEachSlot(flat_, [&](ExprPtr* slot) { Spread(slot, numbers); });
+    bool changed = !numbers.empty();
+    for (auto& block : flat_->always_blocks) {
+      if (numbers.count(block.clock) > 0) {
+        changed = false;  // a clock that stands still keeps its wire
+        numbers.erase(block.clock);
+      }
+      ForEachStatement(&block.statements, [&](Statement* stmt) {
+        for (auto* slot : Slots(stmt)) {
+          Fold(slot);
+        }
+      });
+      FoldIfs(&block.statements);
+    }
+    auto& assigns = flat_->assigns;
+    assigns.erase(std::remove_if(assigns.begin(), assigns.end(),
+                                 [&](const Assign& assign) {
+                                   return numbers.count(assign.lhs) > 0;
+                                 }),
+                  assigns.end());
+    RemoveNets([&](const Net& net) { return numbers.count(net.name) > 0; });
+    return changed;
+  }
+
+  /// Not where a name has to be one: "irq[i]" and events.
+  void Spread(ExprPtr* slot,
+              const std::unordered_map<std::string, ExprPtr>& numbers) {
+    Expr& node = **slot;
+    if (node.kind == ExprKind::kIdentifier) {
+      auto it = numbers.find(node.ident);
+      if (it != numbers.end()) {
+        *slot = CloneExpr(*it->second);
+      }
+      return;
+    }
+    for (auto* part : Parts(&node)) {
+      Spread(part, numbers);
+    }
+  }
+
+  /// Whatever leads to something that can be seen: output, files, waiting.
+  void Mark() {
+    std::unordered_map<std::string, std::vector<std::string>> needs;
+    std::vector<std::string> open;
+    auto names = [](ExprPtr* slot, std::vector<std::string>* out) {
+      ForEachExpr(slot, [&](ExprPtr* expr) {
+        if ((*expr)->kind == ExprKind::kIdentifier) {
+          out->push_back((*expr)->ident);
+        }
+      });
+    };
+    for (const auto& name : ports_) {
+      open.push_back(name);
+    }
+    for (const auto& name : fixed_) {
+      open.push_back(name);
+    }
+    for (auto& assign : flat_->assigns) {
+      names(&assign.rhs, &needs[assign.lhs]);
+    }
+    for (auto& sw : flat_->switches) {
+      names(&sw.control, &open);
+      names(&sw.control_n, &open);
+    }
+    std::function<void(std::vector<Statement>*, std::vector<std::string>*)>
+        walk = [&](std::vector<Statement>* statements,
+                   std::vector<std::string>* around) {
+          for (auto& stmt : *statements) {
+            if (stmt.kind == StatementKind::kAssign && !Stays(&stmt)) {
+              auto& need = needs[stmt.assign.lhs];
+              for (auto* slot : Slots(&stmt)) {
+                names(slot, &need);
+              }
+              need.insert(need.end(), around->begin(), around->end());
+              continue;
+            }
+            const size_t outer = around->size();
+            if (stmt.kind == StatementKind::kIf ||
+                stmt.kind == StatementKind::kCase) {
+              for (auto* slot : Slots(&stmt)) {
+                names(slot, around);
+                if (Calls(slot)) {
+                  names(slot, &open);
+                }
+              }
+            } else if (stmt.kind != StatementKind::kBlock) {
+              for (auto* slot : Slots(&stmt)) {
+                names(slot, &open);
+              }
+              for (const auto* name :
+                   {&stmt.assign.lhs, &stmt.for_init_lhs, &stmt.for_step_lhs}) {
+                open.push_back(*name);
+              }
+              open.insert(open.end(), around->begin(), around->end());
+            }
+            for (auto* body : Bodies(&stmt)) {
+              walk(body, around);
+            }
+            around->resize(outer);
+          }
+        };
+    for (auto& block : flat_->always_blocks) {
+      std::vector<std::string> around = {block.clock};
+      walk(&block.statements, &around);
+    }
+    while (!open.empty()) {
+      const std::string name = std::move(open.back());
+      open.pop_back();
+      if (!live_.insert(name).second) {
+        continue;
+      }
+      auto it = needs.find(name);
+      if (it != needs.end()) {
+        open.insert(open.end(), it->second.begin(), it->second.end());
+      }
+    }
+  }
+
+  /// An assignment that does more than give a value.
+  static bool Stays(Statement* stmt) {
+    return (stmt->assign.delay && !stmt->assign.nonblocking) ||
+           Calls(&stmt->assign.rhs);
+  }
+
+  void Sweep() {
+    std::unordered_set<std::string> dead;
+    for (const auto& net : flat_->nets) {
+      if (live_.count(net.name) == 0) {
+        dead.insert(net.name);
+      }
+    }
+    auto& assigns = flat_->assigns;
+    assigns.erase(std::remove_if(assigns.begin(), assigns.end(),
+                                 [&](const Assign& assign) {
+                                   return dead.count(assign.lhs) > 0;
+                                 }),
+                  assigns.end());
+    for (auto& block : flat_->always_blocks) {
+      Clean(&block.statements, dead);
+    }
+    auto& blocks = flat_->always_blocks;
+    blocks.erase(std::remove_if(blocks.begin(), blocks.end(),
+                                [](const AlwaysBlock& block) {
+                                  return block.statements.empty();
+                                }),
+                 blocks.end());
+    RemoveNets([&](const Net& net) { return dead.count(net.name) > 0; });
+  }
+
+  static void Clean(std::vector<Statement>* statements,
+                    const std::unordered_set<std::string>& dead) {
+    std::vector<Statement> left;
+    for (auto& stmt : *statements) {
+      if (stmt.kind == StatementKind::kAssign &&
+          dead.count(stmt.assign.lhs) > 0) {
+        continue;
+      }
+      for (auto* body : Bodies(&stmt)) {
+        Clean(body, dead);
+      }
+      const bool nothing =
+          (stmt.kind == StatementKind::kIf && stmt.then_branch.empty() &&
+           stmt.else_branch.empty() && !Calls(&stmt.condition)) ||
+          (stmt.kind == StatementKind::kBlock && stmt.block.empty()) ||
+          (stmt.kind == StatementKind::kCase && stmt.default_branch.empty() &&
+           !Calls(&stmt.case_expr) &&
+           std::all_of(stmt.case_items.begin(), stmt.case_items.end(),
+                       [](const CaseItem& item) { return item.body.empty(); }));
+      if (!nothing) {
+        left.push_back(std::move(stmt));
+      }
+    }
+    *statements = std::move(left);
+  }
+
+  Module* flat_;
+  std::unordered_set<std::string> ports_;
+  std::unordered_set<std::string> fixed_;    ///< Forced, or at a switch.
+  std::unordered_set<std::string> written_;  ///< By a process.
+  std::unordered_map<std::string, const Net*> nets_;
+  std::unordered_set<std::string> live_;
+};
+
 }  // namespace
 
 void LowerProgram(Program* program, const LowerOptions& options) {
@@ -3412,6 +3826,14 @@ void LowerProgram(Program* program, const LowerOptions& options) {
   }
   for (auto& module : program->modules) {
     module.tasks.clear();
+  }
+}
+
+void DropUnread(Module* flat) {
+  if (flat->timing_checks.empty() && flat->specify_paths.empty() &&
+      flat->functions.empty() && flat->tasks.empty()) {
+    SpellOutEvents(flat);  // "@* a = b;" waits for b even if a goes
+    Pruner(flat).Run();
   }
 }
 

@@ -12,6 +12,7 @@ set(METALFPGA_SOURCES
   src/core/elaboration.cc
   src/core/lowering.cc
   src/ir/ir.cc
+  src/codegen/kernel_text.cc
   src/codegen/msl_codegen.cc
   src/codegen/host_codegen.mm
   src/runtime/metal_runtime.mm

@@ -1,5 +1,7 @@
 #include "codegen/msl_codegen.hh"
 
+#include "codegen/kernel_text.hh"
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -1766,6 +1768,14 @@ std::string StringLiteralExpr(const std::string& value, int width) {
   return MaskForWidthExpr(literal, width);
 }
 
+/// Bytes of a value of a type that TypeForWidth gives.
+uint64_t BytesOfType(const std::string& type) {
+  if (type.rfind("GpgaWide", 0) == 0) {
+    return static_cast<uint64_t>((std::stoi(type.substr(8)) + 63) / 64) * 8u;
+  }
+  return type == "uint" ? 4u : 8u;
+}
+
 std::string TypeForWidth(int width) {
   if (width > 64) {
     return "GpgaWide" + std::to_string(width);
@@ -1832,6 +1842,21 @@ std::string LateNetChangedExpr(const std::string& val,
     acc += (acc.empty() ? "" : " | ") + term;
   }
   return "((" + acc + ") != 0u)";
+}
+
+/// Any bit of the first of each pair differs from the second.
+std::string DiffersExpr(
+    const std::vector<std::pair<std::string, std::string>>& pairs, int width) {
+  std::string all;
+  const int words = width > 64 ? (width + 63) / 64 : 1;
+  for (const auto& pair : pairs) {
+    for (int k = 0; k < words; ++k) {
+      const std::string w = width > 64 ? ".w[" + std::to_string(k) + "]" : "";
+      all += (all.empty() ? "(" : " | (") + pair.first + w + " ^ " +
+             pair.second + w + ")";
+    }
+  }
+  return "((" + all + ") != 0u)";
 }
 
 /// The bits that a non-blocking assignment has written, next to its value:
@@ -6669,6 +6694,39 @@ std::string EmitRangeSelectUpdate(const std::string& base_expr,
 
 }  // namespace
 
+namespace {
+
+/// What a process gives a value before it waits; "<=" comes later.
+void CollectWrittenAtOnce(const Statement& stmt,
+                          std::unordered_set<std::string>* out) {
+  for (const auto* name :
+       {&stmt.for_init_lhs, &stmt.for_step_lhs, &stmt.force_target,
+        &stmt.release_target}) {
+    if (!name->empty()) {
+      out->insert(*name);
+    }
+  }
+  if (!stmt.assign.lhs.empty() && !stmt.assign.nonblocking) {
+    out->insert(stmt.assign.lhs);
+  }
+  for (const auto* body :
+       {&stmt.for_body, &stmt.while_body, &stmt.repeat_body, &stmt.delay_body,
+        &stmt.event_body, &stmt.wait_body, &stmt.forever_body,
+        &stmt.fork_branches, &stmt.then_branch, &stmt.else_branch, &stmt.block,
+        &stmt.default_branch}) {
+    for (const auto& inner : *body) {
+      CollectWrittenAtOnce(inner, out);
+    }
+  }
+  for (const auto& item : stmt.case_items) {
+    for (const auto& inner : item.body) {
+      CollectWrittenAtOnce(inner, out);
+    }
+  }
+}
+
+}  // namespace
+
 bool DumpsWaves(const Module& module) {
   std::function<bool(const std::vector<Statement>&)> dumps =
       [&](const std::vector<Statement>& statements) {
@@ -6704,6 +6762,176 @@ bool DumpsWaves(const Module& module) {
     }
   }
   return false;
+}
+
+CombPlan PlanComb(const Module& module) {
+  CombPlan plan;
+  if (!module.switches.empty() || !module.timing_checks.empty() ||
+      !module.specify_paths.empty() || !CollectLateNets(module).empty()) {
+    return plan;
+  }
+  for (const auto& net : module.nets) {
+    if (net.type == NetType::kTrireg) {
+      return plan;
+    }
+  }
+  bool overrides = false;
+  std::function<void(const std::vector<Statement>&)> look =
+      [&](const std::vector<Statement>& statements) {
+        for (const auto& stmt : statements) {
+          overrides = overrides || stmt.kind == StatementKind::kForce ||
+                      stmt.kind == StatementKind::kRelease ||
+                      stmt.is_procedural;
+          for (const auto* body :
+               {&stmt.for_body, &stmt.while_body, &stmt.repeat_body,
+                &stmt.delay_body, &stmt.event_body, &stmt.wait_body,
+                &stmt.forever_body, &stmt.fork_branches, &stmt.then_branch,
+                &stmt.else_branch, &stmt.block, &stmt.default_branch}) {
+            look(*body);
+          }
+          for (const auto& item : stmt.case_items) {
+            look(item.body);
+          }
+        }
+      };
+  struct Item {
+    std::string net;                     // of continuous assignments, or
+    const AlwaysBlock* block = nullptr;  // an always @*
+    std::unordered_set<std::string> reads;
+    std::unordered_set<std::string> writes;
+    size_t weight = 1;
+  };
+  std::vector<Item> items;
+  std::unordered_map<std::string, size_t> item_of_net;
+  for (const auto& assign : module.assigns) {
+    if (!assign.rhs) {
+      continue;
+    }
+    auto found = item_of_net.emplace(assign.lhs, items.size());
+    if (found.second) {
+      items.emplace_back();
+      items.back().net = assign.lhs;
+      items.back().writes.insert(assign.lhs);
+    }
+    Item& item = items[found.first->second];
+    const size_t before = item.reads.size();
+    CollectIdentifiers(*assign.rhs, &item.reads);
+    item.weight += 1 + item.reads.size() - before;
+  }
+  for (const auto& block : module.always_blocks) {
+    look(block.statements);
+    if (block.edge != EdgeKind::kCombinational ||
+        AlwaysBlockNeedsScheduler(block)) {
+      continue;
+    }
+    Item item;
+    item.block = &block;
+    for (const auto& stmt : block.statements) {
+      CollectReadSignals(stmt, &item.reads);
+      CollectAssignedSignals(stmt, &item.writes);
+    }
+    item.weight += 2 * item.reads.size() + item.writes.size();
+    items.push_back(std::move(item));
+  }
+  if (overrides || items.empty()) {
+    return plan;
+  }
+  // What depends on what; a circle means the old way.
+  std::unordered_map<std::string, std::vector<size_t>> writers;
+  for (size_t i = 0; i < items.size(); ++i) {
+    for (const auto& name : items[i].writes) {
+      writers[name].push_back(i);
+    }
+  }
+  std::vector<std::vector<size_t>> next(items.size());
+  std::vector<int> waits(items.size(), 0);
+  for (size_t i = 0; i < items.size(); ++i) {
+    std::unordered_set<size_t> before;
+    for (const auto& name : items[i].reads) {
+      auto it = writers.find(name);
+      if (it != writers.end()) {
+        before.insert(it->second.begin(), it->second.end());
+      }
+    }
+    // Two blocks that write one signal keep their order.
+    for (const auto& name : items[i].writes) {
+      for (const size_t other : writers[name]) {
+        if (other < i) {
+          before.insert(other);
+        }
+      }
+    }
+    before.erase(i);
+    for (const size_t other : before) {
+      next[other].push_back(i);
+      ++waits[i];
+    }
+  }
+  std::vector<size_t> order;
+  std::vector<size_t> open;
+  for (size_t i = items.size(); i-- > 0;) {
+    if (waits[i] == 0) {
+      open.push_back(i);
+    }
+  }
+  while (!open.empty()) {  // the last one opened first: chains stay together
+    const size_t i = open.back();
+    open.pop_back();
+    order.push_back(i);
+    for (const size_t other : next[i]) {
+      if (--waits[other] == 0) {
+        open.push_back(other);
+      }
+    }
+  }
+  if (order.size() != items.size()) {
+    return plan;
+  }
+  size_t total = 0;
+  for (const auto& item : items) {
+    total += item.weight;
+  }
+  const size_t share = total / 48 + 1;  // leaves some of the 64 bits
+  size_t weight = 0;
+  for (const size_t i : order) {
+    if (plan.groups.empty() ||
+        (plan.groups.size() < 64u &&
+         (weight >= share ||
+          (!items[i].block && !plan.groups.back().blocks.empty())))) {
+      plan.groups.emplace_back();
+      weight = 0;
+    }
+    CombPlan::Group& group = plan.groups.back();
+    group.repeats = group.repeats || (!items[i].block && !group.blocks.empty());
+    const uint64_t bit = 1ull << (plan.groups.size() - 1u);
+    weight += items[i].weight;
+    if (items[i].block) {
+      group.blocks.push_back(items[i].block);
+    } else {
+      group.nets.insert(items[i].net);
+    }
+    // Inside of a group the assignments come first, then the blocks: one that
+    // reads what a block of its group writes begins a new group.
+    for (const auto& name : items[i].reads) {
+      plan.readers[name] |= bit;
+    }
+    for (const auto& name : items[i].writes) {
+      plan.writers[name] |= bit;
+    }
+    group.outputs.insert(group.outputs.end(), items[i].writes.begin(),
+                         items[i].writes.end());
+  }
+  for (auto& group : plan.groups) {
+    std::sort(group.outputs.begin(), group.outputs.end());
+    group.outputs.erase(
+        std::unique(group.outputs.begin(), group.outputs.end()),
+        group.outputs.end());
+  }
+  return plan;
+}
+
+bool KeepsAllNets(const Module& module) {
+  return DumpsWaves(module) || !PlanComb(module).groups.empty();
 }
 
 std::vector<std::string> CollectLateNets(const Module& module) {
@@ -7820,7 +8048,7 @@ void BuildSchedulerVmSignalLayout(
   packed_slots->clear();
   signal_entries->clear();
   signal_ids->clear();
-  const bool dumps_waves = DumpsWaves(module);
+  const bool dumps_waves = KeepsAllNets(module);
   std::unordered_set<std::string> scheduled_reads;
   for (const auto& block : module.always_blocks) {
     if (block.edge == EdgeKind::kCombinational &&
@@ -13347,7 +13575,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
   }
   out << "struct GpgaParams { uint count; };\n\n";
   out << "constant constexpr ulong __gpga_time = 0ul;\n\n";
-  const bool dumps_waves = DumpsWaves(module);
+  const bool dumps_waves = KeepsAllNets(module);
   const SystemTaskInfo system_task_info = BuildSystemTaskInfo(module);
   const uint32_t service_wide_words = CollectServiceWideWordCount(module);
   if (four_state) {
@@ -16673,15 +16901,17 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       if (!pack_signals) {
         return;
       }
-      out << "  uint __gpga_count = " << count_expr << ";\n";
-      out << "  ulong __gpga_offset = 0ul;\n";
+      // An even number of instances keeps every signal at 8 bytes without
+      // rounding, so its place is this number times a constant.
+      out << "  const ulong __gpga_copies = (ulong)((" << count_expr
+          << " + 1u) & ~1u);\n";
+      uint64_t place = 0;
       for (const auto& sig : packed_signals) {
         int array_size = std::max(1, sig.array_size);
-        out << "  __gpga_offset = (__gpga_offset + 7ul) & ~7ul;\n";
         out << "  device " << sig.type << "* " << sig.name
-            << " = (device " << sig.type << "*)(gpga_state + __gpga_offset);\n";
-        out << "  __gpga_offset += (ulong)__gpga_count * " << array_size
-            << "u * (ulong)sizeof(" << sig.type << ");\n";
+            << " = (device " << sig.type << "*)(gpga_state + __gpga_copies * " << place
+                << "ul);\n";
+        place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
       }
     };
     auto emit_packed_nb_setup = [&](const std::string& count_expr) {
@@ -16689,22 +16919,25 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           (packed_nb_signals.empty() && nb_array_packed_names.empty())) {
         return;
       }
-      out << "  uint __gpga_nb_count = " << count_expr << ";\n";
-      out << "  ulong __gpga_nb_offset = 0ul;\n";
+      // An even number of instances keeps every signal at 8 bytes without
+      // rounding, so its place is this number times a constant.
+      out << "  const ulong __gpga_nb_copies = (ulong)((" << count_expr
+          << " + 1u) & ~1u);\n";
+      uint64_t place = 0;
       for (const auto& sig : packed_signals) {
         int array_size = std::max(1, sig.array_size);
-        out << "  __gpga_nb_offset = (__gpga_nb_offset + 7ul) & ~7ul;\n";
         if (nb_packed_names.count(sig.name) > 0u ||
             nb_array_packed_names.count(sig.name) > 0u) {
           out << "  device " << sig.type << "* nb_" << sig.name
               << " = (device " << sig.type
-              << "*)(nb_state + __gpga_nb_offset);\n";
+              << "*)(nb_state + __gpga_nb_copies * " << place
+                << "ul);\n";
           out << "  device " << sig.type << "* nbb_" << sig.name
               << " = (device " << sig.type
-              << "*)(nbb_state + __gpga_nb_offset);\n";
+              << "*)(nbb_state + __gpga_nb_copies * " << place
+                << "ul);\n";
         }
-        out << "  __gpga_nb_offset += (ulong)__gpga_nb_count * " << array_size
-            << "u * (ulong)sizeof(" << sig.type << ");\n";
+        place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
       }
     };
     std::vector<PackedSignal> packed_force_signals;
@@ -16720,15 +16953,17 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           packed_force_signals.push_back(std::move(shadow));
         }
       }
-      out << "  uint __gpga_force_count = " << count_expr << ";\n";
-      out << "  ulong __gpga_force_offset = 0ul;\n";
+      // An even number of instances keeps every signal at 8 bytes without
+      // rounding, so its place is this number times a constant.
+      out << "  const ulong __gpga_force_copies = (ulong)((" << count_expr
+          << " + 1u) & ~1u);\n";
+      uint64_t place = 0;
       for (const auto& sig : packed_force_signals) {
         int array_size = std::max(1, sig.array_size);
-        out << "  __gpga_force_offset = (__gpga_force_offset + 7ul) & ~7ul;\n";
         out << "  device " << sig.type << "* " << sig.name
-            << " = (device " << sig.type << "*)(sched_force_state + __gpga_force_offset);\n";
-        out << "  __gpga_force_offset += (ulong)__gpga_force_count * " << array_size
-            << "u * (ulong)sizeof(" << sig.type << ");\n";
+            << " = (device " << sig.type << "*)(sched_force_state + __gpga_force_copies * " << place
+                << "ul);\n";
+        place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
       }
     };
 
@@ -17445,6 +17680,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "  // Unmapped resolved assign: " << name << "\n";
       }
     };
+    const CombPlan comb_plan = PlanComb(module);
+    /// Only these nets, if set: a group of the plan.
+    const std::unordered_set<std::string>* only_nets = nullptr;
     auto emit_assign_pass =
         [&](const std::unordered_set<std::string>& locals_ctx,
             const std::unordered_set<std::string>& regs_ctx,
@@ -17467,6 +17705,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             expr_use_counts[key] += 1;
           };
           for (const auto& assign : module.assigns) {
+            if (only_nets && only_nets->count(assign.lhs) == 0) {
+              continue;
+            }
             if (assign.lhs_has_range && multi_driver.count(assign.lhs) == 0) {
               if (SignalIsReal(module, assign.lhs)) {
                 continue;
@@ -17499,7 +17740,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           };
           for (size_t index : ordered_assigns) {
             const auto& assign = module.assigns[index];
-            if (!assign.rhs) {
+            if (!assign.rhs || (only_nets && only_nets->count(assign.lhs) == 0)) {
               continue;
             }
             if (multi_driver.count(assign.lhs) > 0) {
@@ -17733,6 +17974,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             assign_cache.blocked.insert(name);
           }
           for (const auto& entry : drivers_remaining) {
+            if (only_nets && only_nets->count(entry.first) == 0) {
+              continue;
+            }
             if (entry.second != 0) {
               continue;
             }
@@ -18473,7 +18717,59 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
 
     std::function<void(int)> emit_force_overrides;
     std::vector<std::string> override_target_list;
+    /// Works out the groups whose bit is set in __gpga_stale; what changes sets
+    /// the bits of its readers.
+    auto emit_comb_groups = [&](int indent) {
+      const std::string pad(indent, ' ');
+      out << pad << "while (__gpga_stale != 0ul) {\n";
+      for (size_t g = 0; g < comb_plan.groups.size(); ++g) {
+        const CombPlan::Group& group = comb_plan.groups[g];
+        const std::string bit = std::to_string(1ull << g) + "ul";
+        out << pad << "  if ((__gpga_stale & " << bit << ") != 0ul) {\n";
+        out << pad << "    __gpga_stale &= ~" << bit << ";\n";
+        std::string checks;
+        size_t kept = 0;
+        for (const auto& name : group.outputs) {
+          const uint64_t readers =
+              comb_plan.ReadersOf(name) & (group.repeats ? ~0ull : ~(1ull << g));
+          if (readers == 0u) {
+            continue;
+          }
+          const int width =
+              SignalIsReal(module, name) ? 64 : SignalWidth(module, name);
+          std::vector<std::pair<std::string, std::string>> pairs;
+          const std::vector<std::string> planes = {val_name(name), xz_name(name)};
+          for (const auto& plane : planes) {
+            const std::string was = "__gpga_was" + std::to_string(kept++);
+            out << pad << "    const " << TypeForWidth(width) << " " << was
+                << " = " << plane << "[gid];\n";
+            pairs.emplace_back(plane + "[gid]", was);
+          }
+          checks += pad + "    if " + DiffersExpr(pairs, width) +
+                    " { __gpga_stale |= " + std::to_string(readers) + "ul; }\n";
+        }
+        if (!group.nets.empty()) {
+          std::unordered_set<std::string> declared_here;
+          only_nets = &group.nets;
+          emit_continuous_assigns(locals, regs, &declared_here, true);
+          only_nets = nullptr;
+        }
+        for (const AlwaysBlock* block : group.blocks) {
+          ExprCache block_cache;
+          for (const auto& stmt : block->statements) {
+            emit_comb_stmt(stmt, indent + 4, &block_cache);
+          }
+        }
+        out << checks;
+        out << pad << "  }\n";
+      }
+      out << pad << "}\n";
+    };
     auto emit_sched_comb_update = [&](int indent) {
+      if (!comb_plan.groups.empty()) {
+        emit_comb_groups(indent);
+        return;
+      }
       bool has_comb = !module.assigns.empty() || !module.switches.empty();
       if (!has_comb) {
         for (const auto& block : module.always_blocks) {
@@ -21894,6 +22190,26 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               return "GPGA_SCHED_EDGE_ANY";
           }
         };
+        if (!comb_plan.groups.empty()) {
+          // The groups that read what a process can write at once.
+          out << "constant ulong gpga_comb_after[" << procs.size() << "] = {";
+          for (size_t i = 0; i < procs.size(); ++i) {
+            std::unordered_set<std::string> written;
+            if (procs[i].body) {
+              for (const auto& stmt : *procs[i].body) {
+                CollectWrittenAtOnce(stmt, &written);
+              }
+            } else if (procs[i].single) {
+              CollectWrittenAtOnce(*procs[i].single, &written);
+            }
+            uint64_t readers = 0;
+            for (const auto& name : written) {
+              readers |= comb_plan.WokenBy(name);
+            }
+            out << (i == 0 ? "" : ", ") << readers << "ul";
+          }
+          out << "};\n";
+        }
         out << "constant constexpr uint GPGA_SCHED_EDGE_WAIT_COUNT = "
             << edge_waits.size() << "u;\n";
         out << "constant uint gpga_sched_edge_wait_item_offset["
@@ -24102,6 +24418,12 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "    }\n";
         out << "    steps = 0u;\n";
         out << "  }\n";
+        // The host may have changed anything between two dispatches.
+        if (!comb_plan.groups.empty()) {
+          out << "  ulong __gpga_stale = "
+              << (~0ull >> (64u - comb_plan.groups.size())) << "ul;\n";
+        }
+        out << "  bool __gpga_ran = true;  // something to commit\n";
         out << "  while (steps > 0u) {\n";
         out << "    bool did_work = false;\n";
         out << "    bool __gpga_exec_ready =\n";
@@ -24109,25 +24431,6 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_ACTIVE) {\n";
         out << "      if ((sched_flags[gid] & GPGA_SCHED_FLAG_ACTIVE_INIT) != 0u) {\n";
         out << "        sched_flags[gid] &= ~GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
-        if (!nb_targets_sorted.empty()) {
-          out << "        // Initialize NBA shadows and base copies for this delta.\n";
-          for (const auto& target : nb_targets_sorted) {
-            out << "        nb_" << val_name(target) << "[gid] = "
-                << val_name(target) << "[gid];\n";
-            out << "        nb_" << xz_name(target) << "[gid] = "
-                << xz_name(target) << "[gid];\n";
-            out << "        nbb_" << val_name(target) << "[gid] = "
-                << ZeroForWidth(SignalIsReal(module, target)
-                                    ? 64
-                                    : SignalWidth(module, target))
-                << ";\n";
-            out << "        nbb_" << xz_name(target) << "[gid] = "
-                << ZeroForWidth(SignalIsReal(module, target)
-                                    ? 64
-                                    : SignalWidth(module, target))
-                << ";\n";
-          }
-        }
         if (!nb_array_nets.empty()) {
           out << "        // Initialize array NBA shadows and base copies\n";
           out << "        // (dirty-tracked arrays initialize elements on first touch).\n";
@@ -24160,6 +24463,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         }
         if (has_delayed_nba) {
           out << "        if (sched_dnba_count[gid] != 0u) {\n";
+          out << "          __gpga_ran = true;\n";
           out << "          uint __gpga_dnba_base = gid * GPGA_SCHED_MAX_DNBA;\n";
           out << "          uint __gpga_dnba_count = sched_dnba_count[gid];\n";
           out << "          uint __gpga_dnba_write = 0u;\n";
@@ -24214,6 +24518,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "            gpga_" << MslName(module.name) << "_sched_exec_step(";
         emit_sched_param_names();
         out << ", pid, idx, &steps, &did_work, &finished, &stopped, &__gpga_time);\n";
+        out << "            __gpga_ran = true;\n";
+        if (!comb_plan.groups.empty()) {
+          out << "            __gpga_stale |= gpga_comb_after[pid];\n";
+        }
 
         auto emit_inline_assign =
             [&](const SequentialAssign& assign, int indent,
@@ -27960,6 +28268,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         out << "      continue;\n";
         out << "    }\n";
         out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_NBA) {\n";
+        out << "      if (__gpga_ran) {\n";
+        out << "      __gpga_ran = false;\n";
         if (!nb_targets_sorted.empty()) {
           out << "      // Commit scalar NBAs: only the bits that were written,\n";
           out << "      // so blocking writes to the others survive.\n";
@@ -27975,6 +28285,16 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                 force_target_index.count(target) > 0 ||
                 passign_target_index.count(target) > 0;
             out << "      if " << __changed << " {\n";
+            const uint64_t readers = comb_plan.WokenBy(target);
+            std::vector<std::pair<std::string, std::string>> planes;
+            for (const std::string& plane : std::vector<std::string>{val_name(target), xz_name(target)}) {
+              if (readers != 0u) {
+                const std::string was = "__gpga_was" + std::to_string(planes.size());
+                out << "        const " << TypeForWidth(__w) << " " << was << " = "
+                    << plane << "[gid];\n";
+                planes.emplace_back(plane + "[gid]", was);
+              }
+            }
             if (has_override) {
               std::string override_cond = override_active_expr(target);
               out << "        if (" << override_cond << ") {\n";
@@ -27993,6 +28313,11 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
                   << NbaMerge(val_name(target) + "[gid]", __nb_v, __m, __w) << ";\n";
               out << "        " << xz_name(target) << "[gid] = "
                   << NbaMerge(xz_name(target) + "[gid]", __nb_x, __m, __w) << ";\n";
+            }
+            out << "        " << __m << " = " << ZeroForWidth(__w) << ";\n";
+            if (readers != 0u) {
+              out << "        if " << DiffersExpr(planes, __w)
+                  << " { __gpga_stale |= " << readers << "ul; }\n";
             }
             out << "      }\n";
           }
@@ -28022,6 +28347,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               out << "          if (__gpga_m == 0u) {\n";
               out << "            continue;\n";
               out << "          }\n";
+              if (comb_plan.WokenBy(net->name) != 0u) {
+                out << "          __gpga_stale |= "
+                    << comb_plan.WokenBy(net->name) << "ul;\n";
+              }
               out << "          __gpga_bm[__gpga_w] = 0u;\n";
               out << "          __gpga_bm[" << w_s << " + __gpga_w] = 0u;\n";
               out << "          while (__gpga_m != 0u) {\n";
@@ -28044,6 +28373,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               out << "        }\n";
               out << "      }\n";
               continue;
+            }
+            if (comb_plan.WokenBy(net->name) != 0u) {
+              out << "      __gpga_stale |= "
+                  << comb_plan.WokenBy(net->name) << "ul;\n";
             }
             const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
             const std::string __cur_v = val_name(net->name) + "[" + __e + "]";
@@ -28073,6 +28406,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             out << "      }\n";
           }
         }
+        out << "      }\n";
         emit_sched_comb_update(6);
         emit_timing_checks(6);
         out << "      bool any_ready = false;\n";
@@ -35054,7 +35388,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         }
       }
     }
-    return finished_text();
+    return TightenKernel(finished_text(), "gpga_" + MslName(module.name),
+                         options.sched_vm);
   }
 
   std::unordered_set<std::string> sequential_regs;
@@ -35285,15 +35620,17 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
     if (!pack_signals) {
       return;
     }
-    out << "  uint __gpga_count = " << count_expr << ";\n";
-    out << "  ulong __gpga_offset = 0ul;\n";
+    // An even number of instances keeps every signal at 8 bytes without
+    // rounding, so its place is this number times a constant.
+    out << "  const ulong __gpga_copies = (ulong)((" << count_expr
+        << " + 1u) & ~1u);\n";
+    uint64_t place = 0;
     for (const auto& sig : packed_signals) {
       int array_size = std::max(1, sig.array_size);
-      out << "  __gpga_offset = (__gpga_offset + 7ul) & ~7ul;\n";
       out << "  device " << sig.type << "* " << sig.name
-          << " = (device " << sig.type << "*)(gpga_state + __gpga_offset);\n";
-      out << "  __gpga_offset += (ulong)__gpga_count * " << array_size
-          << "u * (ulong)sizeof(" << sig.type << ");\n";
+          << " = (device " << sig.type << "*)(gpga_state + __gpga_copies * " << place
+                << "ul);\n";
+      place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
     }
   };
   auto emit_packed_nb_setup = [&](const std::string& count_expr) {
@@ -35301,38 +35638,43 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         (packed_nb_signals.empty() && nb_array_packed_names.empty())) {
       return;
     }
-    out << "  uint __gpga_nb_count = " << count_expr << ";\n";
-    out << "  ulong __gpga_nb_offset = 0ul;\n";
+    // An even number of instances keeps every signal at 8 bytes without
+    // rounding, so its place is this number times a constant.
+    out << "  const ulong __gpga_nb_copies = (ulong)((" << count_expr
+        << " + 1u) & ~1u);\n";
+    uint64_t place = 0;
     for (const auto& sig : packed_signals) {
       int array_size = std::max(1, sig.array_size);
-      out << "  __gpga_nb_offset = (__gpga_nb_offset + 7ul) & ~7ul;\n";
       if (nb_packed_names.count(sig.name) > 0u ||
           nb_array_packed_names.count(sig.name) > 0u) {
         out << "  device " << sig.type << "* nb_" << sig.name
             << " = (device " << sig.type
-            << "*)(nb_state + __gpga_nb_offset);\n";
+            << "*)(nb_state + __gpga_nb_copies * " << place
+                << "ul);\n";
         out << "  device " << sig.type << "* nbb_" << sig.name
             << " = (device " << sig.type
-            << "*)(nbb_state + __gpga_nb_offset);\n";
+            << "*)(nbb_state + __gpga_nb_copies * " << place
+                << "ul);\n";
       }
-      out << "  __gpga_nb_offset += (ulong)__gpga_nb_count * " << array_size
-          << "u * (ulong)sizeof(" << sig.type << ");\n";
+      place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
     }
   };
   auto emit_packed_force_setup = [&](const std::string& count_expr) {
     if (!pack_signals || !needs_force_shadow) {
       return;
     }
-    out << "  uint __gpga_force_count = " << count_expr << ";\n";
-    out << "  ulong __gpga_force_offset = 0ul;\n";
+    // An even number of instances keeps every signal at 8 bytes without
+    // rounding, so its place is this number times a constant.
+    out << "  const ulong __gpga_force_copies = (ulong)((" << count_expr
+        << " + 1u) & ~1u);\n";
+    uint64_t place = 0;
     for (const auto& sig : packed_force_signals) {
       int array_size = std::max(1, sig.array_size);
-      out << "  __gpga_force_offset = (__gpga_force_offset + 7ul) & ~7ul;\n";
       out << "  device " << sig.type << "* " << sig.name
           << " = (device " << sig.type
-          << "*)(sched_force_state + __gpga_force_offset);\n";
-      out << "  __gpga_force_offset += (ulong)__gpga_force_count * "
-          << array_size << "u * (ulong)sizeof(" << sig.type << ");\n";
+          << "*)(sched_force_state + __gpga_force_copies * " << place
+                << "ul);\n";
+      place += BytesOfType(sig.type) * static_cast<uint64_t>(array_size);
     }
   };
 
@@ -35914,6 +36256,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
     }
   };
 
+  const CombPlan comb_plan = PlanComb(module);
+  /// Only these nets, if set: a group of the plan.
+  const std::unordered_set<std::string>* only_nets = nullptr;
   auto emit_assign_pass =
       [&](const std::unordered_set<std::string>& locals_ctx,
           const std::unordered_set<std::string>& regs_ctx,
@@ -35923,13 +36268,16 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
         std::unordered_map<std::string, std::vector<const Assign*>>
             partial_assigns;
         for (const auto& assign : module.assigns) {
+          if (only_nets && only_nets->count(assign.lhs) == 0) {
+            continue;
+          }
           if (assign.lhs_has_range && multi_driver.count(assign.lhs) == 0) {
             partial_assigns[assign.lhs].push_back(&assign);
           }
         }
         for (size_t index : ordered_assigns) {
           const auto& assign = module.assigns[index];
-          if (!assign.rhs) {
+          if (!assign.rhs || (only_nets && only_nets->count(assign.lhs) == 0)) {
             continue;
           }
           if (multi_driver.count(assign.lhs) > 0) {
@@ -35991,6 +36339,9 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           }
         }
         for (const auto& entry : drivers_remaining) {
+          if (only_nets && only_nets->count(entry.first) == 0) {
+            continue;
+          }
           if (entry.second != 0) {
             continue;
           }
@@ -36480,7 +36831,58 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
 
   std::function<void(int)> emit_force_overrides;
   std::vector<std::string> override_target_list;
+  /// Works out the groups whose bit is set in __gpga_stale; what changes sets
+  /// the bits of its readers.
+  auto emit_comb_groups = [&](int indent) {
+    const std::string pad(indent, ' ');
+    out << pad << "while (__gpga_stale != 0ul) {\n";
+    for (size_t g = 0; g < comb_plan.groups.size(); ++g) {
+      const CombPlan::Group& group = comb_plan.groups[g];
+      const std::string bit = std::to_string(1ull << g) + "ul";
+      out << pad << "  if ((__gpga_stale & " << bit << ") != 0ul) {\n";
+      out << pad << "    __gpga_stale &= ~" << bit << ";\n";
+      std::string checks;
+      size_t kept = 0;
+      for (const auto& name : group.outputs) {
+        const uint64_t readers =
+            comb_plan.ReadersOf(name) & (group.repeats ? ~0ull : ~(1ull << g));
+        if (readers == 0u) {
+          continue;
+        }
+        const int width =
+            SignalIsReal(module, name) ? 64 : SignalWidth(module, name);
+        std::vector<std::pair<std::string, std::string>> pairs;
+        const std::vector<std::string> planes = {MslName(name)};
+        for (const auto& plane : planes) {
+          const std::string was = "__gpga_was" + std::to_string(kept++);
+          out << pad << "    const " << TypeForWidth(width) << " " << was
+              << " = " << plane << "[gid];\n";
+          pairs.emplace_back(plane + "[gid]", was);
+        }
+        checks += pad + "    if " + DiffersExpr(pairs, width) +
+                  " { __gpga_stale |= " + std::to_string(readers) + "ul; }\n";
+      }
+      if (!group.nets.empty()) {
+        std::unordered_set<std::string> declared_here;
+        only_nets = &group.nets;
+        emit_continuous_assigns(locals, regs, &declared_here, true);
+        only_nets = nullptr;
+      }
+      for (const AlwaysBlock* block : group.blocks) {
+        for (const auto& stmt : block->statements) {
+          emit_comb_stmt(stmt, indent + 4);
+        }
+      }
+      out << checks;
+      out << pad << "  }\n";
+    }
+    out << pad << "}\n";
+  };
   auto emit_sched_comb_update = [&](int indent) {
+    if (!comb_plan.groups.empty()) {
+      emit_comb_groups(indent);
+      return;
+    }
     bool has_comb = !module.assigns.empty() || !module.switches.empty();
     if (!has_comb) {
       for (const auto& block : module.always_blocks) {
@@ -39451,6 +39853,26 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             return "GPGA_SCHED_EDGE_ANY";
         }
       };
+      if (!comb_plan.groups.empty()) {
+        // The groups that read what a process can write at once.
+        out << "constant ulong gpga_comb_after[" << procs.size() << "] = {";
+        for (size_t i = 0; i < procs.size(); ++i) {
+          std::unordered_set<std::string> written;
+          if (procs[i].body) {
+            for (const auto& stmt : *procs[i].body) {
+              CollectWrittenAtOnce(stmt, &written);
+            }
+          } else if (procs[i].single) {
+            CollectWrittenAtOnce(*procs[i].single, &written);
+          }
+          uint64_t readers = 0;
+          for (const auto& name : written) {
+            readers |= comb_plan.WokenBy(name);
+          }
+          out << (i == 0 ? "" : ", ") << readers << "ul";
+        }
+        out << "};\n";
+      }
       out << "constant constexpr uint GPGA_SCHED_EDGE_WAIT_COUNT = "
           << edge_waits.size() << "u;\n";
       out << "constant uint gpga_sched_edge_wait_item_offset["
@@ -41500,6 +41922,12 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "    }\n";
       out << "    steps = 0u;\n";
       out << "  }\n";
+      // The host may have changed anything between two dispatches.
+      if (!comb_plan.groups.empty()) {
+        out << "  ulong __gpga_stale = "
+            << (~0ull >> (64u - comb_plan.groups.size())) << "ul;\n";
+      }
+      out << "  bool __gpga_ran = true;  // something to commit\n";
       out << "  while (steps > 0u) {\n";
       out << "    bool did_work = false;\n";
       out << "    bool __gpga_exec_ready =\n";
@@ -41507,18 +41935,6 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_ACTIVE) {\n";
       out << "      if ((sched_flags[gid] & GPGA_SCHED_FLAG_ACTIVE_INIT) != 0u) {\n";
       out << "        sched_flags[gid] &= ~GPGA_SCHED_FLAG_ACTIVE_INIT;\n";
-      if (!nb_targets_sorted.empty()) {
-        out << "        // Initialize NBA shadows and base copies for this delta.\n";
-        for (const auto& target : nb_targets_sorted) {
-          out << "        nb_" << MslName(target) << "[gid] = "
-              << MslName(target) << "[gid];\n";
-          out << "        nbb_" << MslName(target) << "[gid] = "
-              << ZeroForWidth(SignalIsReal(module, target)
-                                  ? 64
-                                  : SignalWidth(module, target))
-              << ";\n";
-        }
-      }
       if (!nb_array_nets.empty()) {
         out << "        // Initialize array NBA shadows and base copies\n";
         out << "        // (dirty-tracked arrays initialize elements on first touch).\n";
@@ -41545,6 +41961,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       }
       if (has_delayed_nba) {
         out << "        if (sched_dnba_count[gid] != 0u) {\n";
+        out << "          __gpga_ran = true;\n";
         out << "          uint __gpga_dnba_base = gid * GPGA_SCHED_MAX_DNBA;\n";
         out << "          uint __gpga_dnba_count = sched_dnba_count[gid];\n";
         out << "          uint __gpga_dnba_write = 0u;\n";
@@ -41594,6 +42011,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "            gpga_" << MslName(module.name) << "_sched_exec_step(";
       emit_sched_param_names();
       out << ", pid, idx, &steps, &did_work, &finished, &stopped, &__gpga_time);\n";
+      out << "            __gpga_ran = true;\n";
+      if (!comb_plan.groups.empty()) {
+        out << "            __gpga_stale |= gpga_comb_after[pid];\n";
+      }
 
     auto emit_inline_assign =
         [&](const SequentialAssign& assign, int indent,
@@ -45002,6 +45423,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
       out << "      continue;\n";
       out << "    }\n";
       out << "    if (sched_phase[gid] == GPGA_SCHED_PHASE_NBA) {\n";
+      out << "      if (__gpga_ran) {\n";
+      out << "      __gpga_ran = false;\n";
       if (!nb_targets_sorted.empty()) {
         out << "      // Commit scalar NBAs: only the bits that were written,\n";
         out << "      // so blocking writes to the others survive.\n";
@@ -45016,6 +45439,16 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
               force_target_index.count(target) > 0 ||
               passign_target_index.count(target) > 0;
           out << "      if " << __changed << " {\n";
+          const uint64_t readers = comb_plan.WokenBy(target);
+          std::vector<std::pair<std::string, std::string>> planes;
+          for (const std::string& plane : std::vector<std::string>{MslName(target)}) {
+            if (readers != 0u) {
+              const std::string was = "__gpga_was" + std::to_string(planes.size());
+              out << "        const " << TypeForWidth(__w) << " " << was << " = "
+                  << plane << "[gid];\n";
+              planes.emplace_back(plane + "[gid]", was);
+            }
+          }
           if (has_override) {
             std::string override_cond = override_active_expr(target);
             out << "        if (" << override_cond << ") {\n";
@@ -45028,6 +45461,11 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           } else {
             out << "        " << MslName(target) << "[gid] = "
                 << NbaMerge(MslName(target) + "[gid]", __nb, __m, __w) << ";\n";
+          }
+          out << "        " << __m << " = " << ZeroForWidth(__w) << ";\n";
+          if (readers != 0u) {
+            out << "        if " << DiffersExpr(planes, __w)
+                << " { __gpga_stale |= " << readers << "ul; }\n";
           }
           out << "      }\n";
         }
@@ -45055,6 +45493,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             out << "          if (__gpga_m == 0u) {\n";
             out << "            continue;\n";
             out << "          }\n";
+            if (comb_plan.WokenBy(net->name) != 0u) {
+              out << "          __gpga_stale |= "
+                  << comb_plan.WokenBy(net->name) << "ul;\n";
+            }
             out << "          __gpga_bm[__gpga_w] = 0u;\n";
             out << "          __gpga_bm[" << w_s << " + __gpga_w] = 0u;\n";
             out << "          while (__gpga_m != 0u) {\n";
@@ -45069,6 +45511,10 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
             out << "        }\n";
             out << "      }\n";
             continue;
+          }
+          if (comb_plan.WokenBy(net->name) != 0u) {
+            out << "      __gpga_stale |= "
+                << comb_plan.WokenBy(net->name) << "ul;\n";
           }
           const std::string __e = "(gid * " + std::to_string(net->array_size) + "u) + i";
           const std::string __cur = MslName(net->name) + "[" + __e + "]";
@@ -45091,6 +45537,7 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
           out << "      }\n";
         }
       }
+      out << "      }\n";
       emit_sched_comb_update(6);
       emit_timing_checks(6);
         out << "      bool any_ready = false;\n";
@@ -51592,7 +52039,8 @@ std::string EmitMSLText(const Module& module, const MslEmitOptions& options) {
     }
     }
   }
-  return finished_text();
+  return TightenKernel(finished_text(), "gpga_" + MslName(module.name),
+                         options.sched_vm);
 }
 
 }  // namespace

@@ -2496,7 +2496,7 @@ bool InitSchedulerVmBuffers(
             static_cast<uint64_t>(std::max<uint32_t>(1u, slot.array_size));
         const uint64_t word_size =
             static_cast<uint64_t>(std::max<uint32_t>(1u, slot.word_size));
-        offset += static_cast<uint64_t>(instance_count) * array_size * word_size;
+        offset += gpga::PackedCopies(instance_count) * array_size * word_size;
       }
       auto* entries =
           static_cast<GpgaSchedVmSignalEntry*>(signal_entry_buf->contents());
@@ -3897,7 +3897,7 @@ PackedStateLayout BuildPackedStateLayout(const gpga::Module& module,
   for (const auto& port : module.ports) {
     port_names.insert(port.name);
   }
-  const bool dumps_waves = gpga::DumpsWaves(module);
+  const bool dumps_waves = gpga::KeepsAllNets(module);
   std::vector<std::string> reg_names;
   for (const auto& net : module.nets) {
     if (net.array_size > 0) {
@@ -3967,11 +3967,11 @@ PackedStateLayout BuildPackedStateLayout(const gpga::Module& module,
       entry.has_val = true;
       entry.val_offset = offset;
     }
-    offset += static_cast<size_t>(count) * array_size * elem_size;
+    offset += gpga::PackedCopies(count) * array_size * elem_size;
   };
   auto add_decay = [&]() {
     offset = Align8(offset);
-    offset += static_cast<size_t>(count) * sizeof(uint64_t);
+    offset += gpga::PackedCopies(count) * sizeof(uint64_t);
   };
   for (const auto& port : module.ports) {
     add_segment(port.name, false);
@@ -7212,7 +7212,13 @@ bool RunMetal(const gpga::Module& module, const std::string& msl,
     std::cerr << "Compiling Metal source (" << msl.size() << " bytes)...\n";
   }
   auto compile_start = std::chrono::steady_clock::now();
-  if (!runtime.CompileSource(msl, {"include"}, error)) {
+  std::string source = msl;
+  if (const char* path = std::getenv("METALFPGA_MSL")) {
+    // An edited copy of what --emit-msl wrote, to try a change of the kernel.
+    std::ifstream file(path);
+    source.assign(std::istreambuf_iterator<char>(file), {});
+  }
+  if (!runtime.CompileSource(source, {"include"}, error)) {
     return false;
   }
   if (run_verbose) {
@@ -10444,6 +10450,9 @@ int RunCompiler(int argc, char** argv) {
   if (!elaborated || diagnostics.HasErrors()) {
     diagnostics.RenderTo(std::cerr);
     return 1;
+  }
+  if (!gpga::DumpsWaves(design.top)) {
+    gpga::DropUnread(&design.top);
   }
   if (!diagnostics.Items().empty()) {
     diagnostics.RenderTo(std::cerr);
