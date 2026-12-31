@@ -51,8 +51,11 @@ way. This page says what is left.
 ## Speed
 
 A single design is slow on a GPU: the strength of this program is many of them at
-once (`--count`). PicoRV32 with multiplier and divider needs about a minute for a
-small program with 12 memory writes. Values of thousands of bits take
+once (`--count`). PicoRV32 runs at 260 clock cycles a second alone and at 200,000
+with 16,384 copies together (M1); Icarus does 36,600. The reason is the scheduler,
+not the GPU: every pass works all combinational logic out again and goes through
+every register in main memory. The same CPU as one function per clock edge, with its
+registers in local variables, reached 28,000 alone and 52 million together. Values of thousands of bits take
 Apple's compiler minutes, or make it give up.
 
 ## The Icarus test suite

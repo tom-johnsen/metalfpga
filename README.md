@@ -24,8 +24,9 @@ can emit Metal kernels and host-side scaffolding for execution.
 
 Known gaps:
 
-- Large designs are slow: PicoRV32 with multiplier and divider needs about a
-  minute for a small program with 12 memory writes (December 2026).
+- Large designs are slow: PicoRV32 runs at 260 clock cycles a second alone, and at
+  200,000 with 16,384 copies together (M1, December 2026); Icarus does 36,600.
+  Compiling takes 11 s the first time.
 - The first design with `real` numbers compiles the real library, which takes
   about two minutes; after that it comes from `~/Library/Caches/metalfpga`.
 - A non-blocking write to a part of an array element, followed by a blocking
