@@ -29,18 +29,23 @@ way. This page says what is left.
 | Functions in a concatenation (`{$fgetc(f), $fgetc(f)}`) are called from the right to the left | all modes |
 | `\a.b ` (an escaped name with a point) and `a.b` (b of the instance a) are the same signal | all modes |
 | The charge of a `trireg` behind a switch does not reach the other side | 4-state |
+| `localparam [7:0] P = -1.0` keeps the real number instead of 255 | all modes |
+| A text that goes on after a `\` at the end of the line keeps the line break; `%d` without an argument prints `<missing>` | all modes |
 | `` $printtimescale `` prints other words than Icarus, and `%x` or `%b` of a real number its bits | all modes |
 
 ## Not supported
 
 | What | What it says |
 | --- | --- |
+| **A memory of another instance** (`u.mem[0] = 3`, `$readmemh(..., u.mem)`, reading `u.mem[i]`); its registers and wires work | invalid operands to binary expression, from Metal; `u.mem[1][3:0]`: part select requires identifier |
+| A parameter of another instance (`u.P`) | use of undeclared identifier, from Metal |
 | `force`, `assign`, `release` and `deassign` in a process for a part of a variable or a concatenation | expected '=' in force statement |
 | Switches (`tran`, `cmos`) inside generate blocks | not supported in generate blocks |
 | Tasks of a module above, called by its name (`top.task`) | unknown task |
 | `defparam` through generate blocks with an index in the middle | unknown instance |
 | Arrays, `disable` and `$sqrt` in functions that parameters are worked out with | not supported in constant function |
 | An array inside a recursive task or function, or a fork that it calls itself in | an inside ... / calls itself inside of a fork |
+| `$readmemh` and `$writememh` with a file that cannot be opened: the run ends instead of going on | failed to open readmem file |
 | `$q_initialize` and its kin, `$countdrivers`, `$dist_*` | unsupported system function |
 
 ## Speed
